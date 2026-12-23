@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response, WebSocket
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from opentelemetry import trace
 from pydantic import BaseModel
 
@@ -24,6 +25,7 @@ from .models import ChatRequest, ChatResponse, State
 from .quality import StepKind, Trajectory
 from .session_store import load_session, save_session, session_store_info
 from .security import require_internal_access
+from .startup_checks import enforce_startup_config, run_checks
 from .telemetry.langfuse_setup import flush as langfuse_flush, init_langfuse
 from .telemetry.logging import configure_logging
 from .telemetry.tracing import configure_tracer
@@ -42,6 +44,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_ERROR_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo temporarily unavailable</title>
+<style>body{font-family:system-ui,sans-serif;background:#030712;color:#e5e7eb;
+display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:32rem;padding:2rem}
+a{color:#93c5fd}</style></head>
+<body><main><h1>The demo is temporarily unavailable</h1>
+<p>Something went wrong on our side. Please try again in a few minutes.</p>
+<p><a href="https://sergiunicoara.github.io">Back to the portfolio</a></p>
+</main></body></html>"""
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception) -> Response:
+    """Friendly fallback for unhandled errors (Starlette still logs the traceback)."""
+    if "text/html" in request.headers.get("accept", ""):
+        return HTMLResponse(_ERROR_PAGE, status_code=500)
+    return JSONResponse(
+        {"detail": "The demo is temporarily unavailable. Please try again shortly."},
+        status_code=500,
+    )
 
 
 def _auto_validation_enabled() -> bool:
@@ -82,6 +108,7 @@ async def startup_event() -> None:
         otlp_endpoint=os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
     )
     init_langfuse()  # initialise early so first request isn't slow
+    await run_in_threadpool(enforce_startup_config)
     logger.info("Recruiter Agent started | service=%s", SERVICE_NAME)
 
 
@@ -614,11 +641,16 @@ async def session_summary_endpoint(session_id: str) -> Dict[str, Any]:
 # ------------------------------------------------------------------
 
 @app.get("/health")
-async def health_endpoint() -> Dict[str, Any]:
-    """Service health check with session store backend info."""
+def health_endpoint(response: Response) -> Dict[str, Any]:
+    """Health check: 200 when the database and Gemini work, otherwise 503."""
+    checks = run_checks()
+    healthy = all(status == "ok" for status in checks.values())
+    if not healthy:
+        response.status_code = 503
     return {
-        "status": "ok",
+        "status": "ok" if healthy else "degraded",
         "service": SERVICE_NAME,
+        "checks": checks,
         "session_store": session_store_info(),
     }
 

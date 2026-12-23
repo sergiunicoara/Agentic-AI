@@ -379,7 +379,7 @@ gcloud run deploy recruiter-agent --source . --region europe-west1 \
 `--timeout=3600` keeps long voice WebSocket sessions alive; `--min-instances=1` avoids cold-start latency on the first call.
 
 **Required secrets:**
-- `GOOGLE_API_KEY` — Gemini API key
+- `GOOGLE_API_KEY` — Gemini API key (optional; without it the app uses Vertex AI through Google Cloud credentials, as Cloud Run does)
 - `INTERNAL_API_KEY` — required by `/mcp` and `/a2a` endpoints; pass it as `X-Internal-Api-Key`
 - `DEEPGRAM_API_KEY` — Deepgram STT
 - `GOOGLE_APPLICATION_CREDENTIALS` — service account JSON for Google Cloud TTS

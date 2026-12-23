@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app.server import app
@@ -5,6 +6,13 @@ from app.security import reset_rate_limits
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _no_gemini_network(monkeypatch):
+    """Keep /health offline: the real Gemini probe needs credentials."""
+    monkeypatch.setattr("app.startup_checks.check_gemini", lambda: "ok")
+    monkeypatch.setattr("app.startup_checks.check_database", lambda: "ok")
 
 
 def test_health():
