@@ -70,6 +70,31 @@ def _try_configure_client() -> bool:
         return False
 
 
+def _build_prompt(context: str, question: str) -> str:
+    """Prompt shared by query() and query_stream()."""
+    return f"""You are helping a recruiter learn about a candidate, Sergiu, based ONLY on the CV excerpts below.
+
+CV content:
+{context}
+
+Question or job description:
+{question}
+
+Instructions:
+- Answer concisely and directly.
+- Use ONLY facts from the CV content above. Never invent or stretch experience.
+- If the CV does not contain the answer, say: "{NOT_FOUND_MSG}"
+
+When asked about fit for a role:
+- Start with the requirements the CV supports, one short line of evidence each (under 20 words).
+- Then list the others under "Not mentioned in these CV excerpts". Do not say he lacks them.
+- State location and availability as facts, without judging whether they suit the role.
+- Give no overall verdict or rating; the recruiter decides.
+- Do not comment on career gaps, career changes, length of tenure, age or family matters.
+  If the question asks directly about work history or dates, answer it factually.
+""".strip()
+
+
 def _any_word(text: str, words: List[str]) -> bool:
     """Word-boundary membership test.
 
@@ -623,20 +648,7 @@ class CVRAG:
         if not _try_configure_client():
             return NOT_FOUND_MSG
 
-        prompt = f"""
-You are helping a recruiter understand a candidate's fit based ONLY on their CV.
-
-CV content:
-{context}
-
-Question:
-{question}
-
-Instructions:
-- Answer concisely and directly.
-- Use ONLY facts from the CV content above.
-- If the CV does not contain the answer, say: "{NOT_FOUND_MSG}"
-""".strip()
+        prompt = _build_prompt(context, question)
 
         try:
             resp = _client.models.generate_content(model=GEN_MODEL, contents=prompt)  # type: ignore[union-attr]
@@ -685,19 +697,7 @@ Instructions:
             return
 
         context = "\n\n---\n\n".join(relevant_chunks)
-        prompt = f"""You are helping a recruiter understand a candidate's fit based ONLY on their CV.
-
-CV content:
-{context}
-
-Question:
-{question}
-
-Instructions:
-- Answer concisely and directly.
-- Use ONLY facts from the CV content above.
-- If the CV does not contain the answer, say: "{NOT_FOUND_MSG}"
-""".strip()
+        prompt = _build_prompt(context, question)
 
         # 3) Stream Gemini tokens via a thread-safe Queue bridge
         #    (google-genai SDK's generate_content_stream is sync-only)
