@@ -409,7 +409,7 @@ def format_project_deep_dive(
     fit_text = "\n".join(fit_reasons)
 
     return (
-        f"### 🔍 Deep Dive ({index+1}/{total}): **{project['title']}**\n\n"
+        f"**Deep Dive {index+1} of {total}: {project['title']}**\n\n"
         f"**Target role:** {role}\n"
         f"**Evaluation criteria:** {', '.join(criteria)}\n\n"
         f"**What this project is about**\n"
@@ -920,10 +920,10 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
 
             return {
                 "reply": (
-                    f"### 📝 ATS-ready Summary for **{role}**\n\n"
+                    f"**ATS-ready summary for {role}**\n\n"
                     f"{summaries['ats']}\n\n"
                     "---\n\n"
-                    f"### ✉️ Recruiter Email Template\n\n"
+                    f"**Recruiter email template**\n\n"
                     f"{summaries['email']}\n\n"
                     "You can reply with:\n"
                     "- `1` or `another` for project deep dives\n"

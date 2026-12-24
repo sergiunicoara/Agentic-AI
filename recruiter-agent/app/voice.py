@@ -14,20 +14,13 @@ from opentelemetry import trace
 from .agent import agent_turn, agent_turn_stream, is_criteria_input
 from .models.state import State
 from .session_store import load_session, save_session
-from .tts_streaming import _split_sentences, _strip_markdown, stream_tts_sentences
+from .tts_streaming import _EMOJI_RE, _split_sentences, _strip_markdown, stream_tts_sentences
 from .turn_state import TurnStateMachine, drop_stale_transcripts
 
 logger = logging.getLogger(__name__)
 
 _tts_client = texttospeech.TextToSpeechClient()
 
-_EMOJI_RE = re.compile(
-    "[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
-    "\U0001F700-\U0001F77F\U0001F780-\U0001F7FF\U0001F800-\U0001F8FF"
-    "\U0001F900-\U0001F9FF\U0001FA00-\U0001FA6F\U0001FA70-\U0001FAFF"
-    "\U00002702-\U000027B0\U000024C2-\U0001F251\U0001F1E0-\U0001F1FF]+",
-    re.UNICODE,
-)
 _TTS_VOICE = texttospeech.VoiceSelectionParams(
     language_code="en-US", name="en-US-Neural2-D"
 )

@@ -290,7 +290,11 @@ document.addEventListener("DOMContentLoaded", function () {
           ? "bg-slate-800/90 text-slate-50 border border-slate-700/80"
           : "bg-sky-500/10 text-slate-100 border border-sky-500/40");
 
-      bubble.innerHTML = String(text).replace(/\n/g, "<br/>");
+      bubble.innerHTML = String(text)
+        .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+        .replace(/`([^`\n]+)`/g, "$1")
+        .replace(/\n/g, "<br/>");
       wrap.appendChild(bubble);
 
       if (sender === "ai") {
@@ -477,6 +481,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
     function stripMarkdown(text) {
       return text
+        .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, "") // emoji are read out by name
         .replace(/#{1,6}\s*/g, "")          // ### headings
         .replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1")  // **bold** / *italic*
         .replace(/`([^`]+)`/g, "$1")         // `code`
