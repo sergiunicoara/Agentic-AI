@@ -522,7 +522,10 @@ document.addEventListener("DOMContentLoaded", function () {
       window.speechSynthesis.speak(utter);
     };
 
-    window._voiceAutoSpeak = function () {};  // server TTS handles auto-speak in voice mode
+    // Reads typed replies aloud. In a voice session the server already sends audio.
+    window._voiceAutoSpeak = function (text) {
+      if (autoSpeak && !isRecording) window._voiceSpeak(text);
+    };
 
     ["page-stop", "widget-stop"].forEach(function (id) {
       const btn = document.getElementById(id);
