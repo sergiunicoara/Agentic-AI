@@ -18,3 +18,17 @@ class State(BaseModel):
     trajectory: Trajectory = Field(default_factory=lambda: Trajectory(steps=[]))
 
     extra: Dict[str, Any] = Field(default_factory=dict)
+
+    def for_client(self) -> Dict[str, Any]:
+        """State the browser keeps and sends back with its next message.
+
+        Project objects stay on the server: they are large, and get reloaded
+        from cache. The deep-dive index is kept.
+        """
+        return {
+            "source": self.source,
+            "role": self.role,
+            "criteria": self.criteria,
+            "memory": self.memory,
+            "extra": {k: v for k, v in self.extra.items() if k != "projects"},
+        }

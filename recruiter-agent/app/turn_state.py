@@ -44,14 +44,31 @@ Usage
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from enum import Enum
-from typing import Optional
+from typing import Callable, Optional
 
 from opentelemetry import trace
 
 logger = logging.getLogger(__name__)
+
+
+def drop_stale_transcripts(
+    queue: "asyncio.Queue[str]", must_keep: Callable[[str], bool]
+) -> int:
+    """Drop commands that stacked up while the agent spoke; return how many.
+
+    The newest transcript always stays, and so does anything *must_keep* accepts.
+    """
+    pending = []
+    while not queue.empty():
+        pending.append(queue.get_nowait())
+    kept = [t for t in pending[:-1] if must_keep(t)] + pending[-1:]
+    for transcript in kept:
+        queue.put_nowait(transcript)
+    return len(pending) - len(kept)
 
 
 class TurnPhase(Enum):

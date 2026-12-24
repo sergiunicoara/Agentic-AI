@@ -14,7 +14,8 @@ from .tools import (
     select_best_projects_for_role,
     generate_ats_summary_and_email,
 )
-from .utils.normalize import normalize_criteria, VALID_CRITERIA
+from .utils.criteria_display import humanize_criteria
+from .utils.normalize import MAX_CRITERIA, canonical_criterion, normalize_criteria
 from .cv_rag import get_cv_rag  # <-- CV RAG integration
 
 # Langfuse v4 — optional, degrades gracefully
@@ -531,50 +532,147 @@ def _derive_criteria_from_jd(msg: str) -> List[str]:
     return normalized
 
 
+# "add X", "please include X", "can you also consider X"
+_ADD_REQUEST_RE = re.compile(
+    r"^(?:(?:please|ok|okay|and|also|oh|yes|yeah|so|now|i|i'd|we|we'd|would|like|want|need|"
+    r"to|can|could|you|let's|lets)[\s,]+)*(?:add|include|consider)\b[\s:,-]*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+# "also X", "and X", "plus X"
+_ALSO_RE = re.compile(r"^(?:(?:and|also|plus|oh)[\s,]+)+", re.IGNORECASE)
+_ADD_LEAD_RE = re.compile(
+    r"^(?:(?:one|another|a|an|the|new|more|extra|criterion|criteria|requirements?|called|is|are)"
+    r"(?:[\s:,-]+|$))+",
+    re.IGNORECASE,
+)
+_ADD_TAIL_RE = re.compile(
+    r"[\s,]*\b(?:too|as well|also|please|(?:as|to)\s+(?:(?:a|an|the|my|our|your)\s+)?"
+    r"(?:(?:new|another|extra)\s+)?(?:criterion|criteria|requirements?|list))$",
+    re.IGNORECASE,
+)
+_NOT_CRITERIA = {"summary", "ats", "ats summary", "email", "project", "next project", "another project"}
+
+
+def _split_criteria(text: str) -> List[str]:
+    """Split "RAG, ownership and leadership" into separate criteria.
+
+    "and" only splits next to a known criterion, so "research and development"
+    stays whole.
+    """
+    items: List[str] = []
+    for part in re.split(r"[,;\n]+", text):
+        words = re.split(r"\s+(?:and|&|plus)\s+", part.strip(), flags=re.IGNORECASE)
+        items.extend(words if any(canonical_criterion(w) for w in words) else [part])
+
+    cleaned = []
+    for item in items:
+        item = re.sub(r"^(?:and|plus)\s+|\s+(?:and|plus)$", "", item.strip(" .:!?-*"), flags=re.IGNORECASE)
+        if item and not item.isdigit() and item.lower() not in {"and", "plus"}:
+            cleaned.append(item)
+    return cleaned
+
+
+def _parse_added_criteria(msg: str) -> Optional[List[str]]:
+    """Criteria the recruiter wants to add to the ones already set.
+
+    Returns None when the message is not about adding criteria, and [] for a
+    request that names none ("add another criterion"). Without an explicit
+    "add", every item must be a known criterion. That covers voice, where a
+    pause splits one list into several transcripts.
+    """
+    text = msg.strip().strip(".,!;:").strip()
+    if _explicit_candidate_question(msg) or _is_job_description(msg):
+        return None
+
+    request = _ADD_REQUEST_RE.match(text)
+    if not request:
+        items = _split_criteria(_ALSO_RE.sub("", text))
+        return items if items and all(canonical_criterion(i) for i in items) else None
+
+    rest = _ADD_LEAD_RE.sub("", request.group(1).strip())
+    while _ADD_TAIL_RE.search(rest):
+        rest = _ADD_TAIL_RE.sub("", rest)
+    low = rest.lower()
+    if "?" in rest or low in _NOT_CRITERIA or any(r in low for r in VALID_ROLES):
+        return None
+    if re.search(r"\b(?:he|him|his|sergiu)\b", low):
+        return None
+    items = _split_criteria(rest)
+    return items if all(len(i.split()) <= 6 for i in items) else None
+
+
+def is_criteria_input(state: State, msg: str) -> bool:
+    """True if skipping this message would lose a criterion."""
+    return _awaiting_criteria(state) or bool(_parse_added_criteria(msg))
+
+
+def _over_limit_note(names: List[str]) -> str:
+    return (
+        f"\n\n⚠️ I can track up to {MAX_CRITERIA} criteria, so I left out: "
+        f"**{', '.join(humanize_criteria(names))}**. "
+        "Say `change criteria` to start a new list."
+    )
+
+
+def _add_criteria(state: State, items: List[str]) -> Dict[str, Any]:
+    if not items:
+        return {
+            "reply": "Sure. Which criterion should I add? For example: `add communication`.",
+            "state": state,
+        }
+
+    before = list(state.criteria)
+    wanted = before + [c for c in normalize_criteria(items, limit=100) if c not in before]
+    state.criteria = wanted[: max(MAX_CRITERIA, len(before))]
+    added = state.criteria[len(before):]
+    left_out = wanted[len(state.criteria):]
+
+    if added:
+        remember(state, "add_criteria", {"added": added, "criteria": list(state.criteria)})
+        # The project shortlist depends on the criteria, so rebuild it.
+        state.extra.pop("projects", None)
+        state.extra.pop("deep_dive_index", None)
+
+    if added:
+        head = f"Added **{', '.join(humanize_criteria(added))}**."
+    elif left_out:
+        head = "Your list is full."
+    else:
+        head = "That's already on your list."
+    reply = f"{head} I'm now evaluating against: **{', '.join(humanize_criteria(state.criteria))}**."
+    if left_out:
+        reply += _over_limit_note(left_out)
+    reply += "\n\nSay **next** for a project deep dive or **summary** for an ATS summary."
+    return {"reply": reply, "state": state}
+
+
+def _routes_to_cv(state: State, msg: str) -> bool:
+    """CV Q&A is available anytime, except that it must not swallow criteria.
+
+    While awaiting criteria, only an explicit question about the candidate may
+    interrupt; "add certifications" adds a criterion instead of asking one.
+    """
+    if not _looks_like_cv_question(msg) or _explicit_candidate_question(msg):
+        return _looks_like_cv_question(msg)
+    return not _awaiting_criteria(state) and not (state.role and _parse_added_criteria(msg))
+
+
 def _split_recognized_unrecognized(raw_crit: List[str]) -> Tuple[List[str], List[str]]:
     """
-    Using VALID_CRITERIA, separate canonical criteria from extra contextual ones.
+    Normalize every criterion, and list which ones are not standard ones.
 
-    Recognized: normalized canonical keys (e.g. 'leadership').
-    Unrecognized: raw strings that don't map to any canonical criterion.
+    Non-standard criteria are kept as slugs in the first list too.
     """
-    recognized = normalize_criteria(raw_crit)
-
-    # Build a quick lookup of all known variants → canonical
-    variant_to_canon: Dict[str, str] = {}
-    for canon, variants in VALID_CRITERIA.items():
-        variant_to_canon[canon] = canon
-        for v in variants:
-            variant_to_canon[v] = canon
-
-    unrecognized: List[str] = []
-    for raw in raw_crit:
-        x = raw.strip().lower().strip(" .;:,!?")
-        if not x:
-            continue
-        if x not in variant_to_canon:
-            unrecognized.append(raw)
-
-    # de-duplicate recognized while preserving order
-    seen = set()
-    dedup_recognized: List[str] = []
-    for c in recognized:
-        if c not in seen:
-            seen.add(c)
-            dedup_recognized.append(c)
-
-    return dedup_recognized, unrecognized
+    recognized = normalize_criteria(raw_crit, limit=100)
+    unrecognized = [raw for raw in raw_crit if not canonical_criterion(raw)]
+    return recognized, unrecognized
 
 
 def _format_criteria_confirmation(
     role: Optional[str],
     recognized: List[str],
-    unrecognized: List[str],
 ) -> str:
-    """
-    Nicely formatted message after criteria parsing.
-    Unknown items are shown as context, not hard filters.
-    """
+    """Nicely formatted message after criteria parsing."""
     header_parts: List[str] = []
     if role:
         header_parts.append(f"for **{role}**")
@@ -590,11 +688,6 @@ def _format_criteria_confirmation(
             # show canonical criteria nicely
             label = c.replace("_", " ").title()
             lines.append(f"- **{label}**")
-
-    if unrecognized:
-        lines.append("\nI’ll also keep these in mind as *extra context* (not strict filters):")
-        for u in unrecognized:
-            lines.append(f"- {u}")
 
     lines.append(
         "\nFrom here you can:\n"
@@ -712,15 +805,9 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
         }
 
     # --------------------------------------------------------
-    # CV Q&A (RAG) — available ANYTIME, except that it must not swallow
-    # the recruiter's answer to a question the agent just asked. While
-    # awaiting criteria, only an explicit question about the candidate
-    # may interrupt; plain criteria text ("cloud-based architecture,
-    # ownership") is handled by the criteria stage below.
+    # CV Q&A (RAG) — see _routes_to_cv for what it must not swallow
     # --------------------------------------------------------
-    if _looks_like_cv_question(msg) and not (
-        _awaiting_criteria(state) and not _explicit_candidate_question(msg)
-    ):
+    if _routes_to_cv(state, msg):
         rag_result = answer_from_cv(state, msg)
         if rag_result is not None:
             return rag_result
@@ -752,6 +839,12 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
     # 1. If we already have role + criteria → menu mode
     # --------------------------------------------------------
     if state.role and state.criteria:
+        # Before role and menu matching: "add developer experience" is not a new
+        # role, and "add one more: ownership" is not a request for more projects.
+        added = _parse_added_criteria(msg)
+        if added is not None:
+            return _add_criteria(state, added)
+
         role = state.role
         criteria = state.criteria
 
@@ -868,7 +961,8 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
                 "You can:\n"
                 "1) Project deep dive (`1`, `another`, `next`)\n"
                 "2) ATS summary + email (`2`, `ats`)\n"
-                "Or paste a job description for extra context.\n\n"
+                "Say `add` and a criterion to extend your list, "
+                "or paste a job description for extra context.\n\n"
                 "At any point, you can also ask CV questions like:\n"
                 "- `What is his phone number?`\n"
                 "- `Which certifications does he have?`\n"
@@ -918,7 +1012,6 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
                 reply = _format_criteria_confirmation(
                     role=role,
                     recognized=implicit_criteria,
-                    unrecognized=[],
                 )
                 return {"reply": reply, "state": state}
 
@@ -991,33 +1084,21 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
                 "state": state,
             }
 
-        # remove punctuation: leadershi; → leadership
-        clean_msg = re.sub(r"[^\w\s,]+", "", msg).strip()
-
-        # parse into list
-        if "," in clean_msg:
-            raw_crit = [
-                c.strip()
-                for c in clean_msg.split(",")
-                if c.strip() and not c.strip().isdigit()
-            ]
-        else:
-            if len(clean_msg) < 3:
-                return {
-                    "reply": (
-                        "Please provide criteria with a bit more detail "
-                        "(e.g. `production RAG`, `ownership`, `communication`)."
-                    ),
-                    "state": state,
-                }
-            raw_crit = [clean_msg]
-
+        raw_crit = _parse_added_criteria(msg)
+        if raw_crit is None:
+            raw_crit = _split_criteria(msg)
         recognized, unrecognized = _split_recognized_unrecognized(raw_crit)
+        if not recognized or len("".join(recognized)) < 3:
+            return {
+                "reply": (
+                    "Please provide criteria with a bit more detail "
+                    "(e.g. `production RAG`, `ownership`, `communication`)."
+                ),
+                "state": state,
+            }
 
-        # If nothing recognized at all, fall back to raw (but still keep behavior predictable)
-        if not recognized and raw_crit:
-            recognized = raw_crit[:3]
-
+        left_out = recognized[MAX_CRITERIA:]
+        recognized = recognized[:MAX_CRITERIA]
         state.criteria = recognized
         remember(
             state,
@@ -1028,8 +1109,9 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
         reply = _format_criteria_confirmation(
             role=state.role,
             recognized=recognized,
-            unrecognized=unrecognized,
         )
+        if left_out:
+            reply += _over_limit_note(left_out)
 
         return {"reply": reply, "state": state}
 
@@ -1073,11 +1155,7 @@ async def agent_turn_stream(
     msg = user_message.strip()
 
     # ── CV RAG streaming path ────────────────────────────────────────────────
-    # Same context guard as agent_turn(): don't let a CV keyword swallow the
-    # recruiter's answer to the criteria question the agent just asked.
-    if _looks_like_cv_question(msg) and not (
-        _awaiting_criteria(state) and not _explicit_candidate_question(msg)
-    ):
+    if _routes_to_cv(state, msg):
         rag = get_cv_rag()
         if hasattr(rag, "query_stream"):
             # Prefix matches the synchronous answer_from_cv() framing

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -153,7 +154,8 @@ async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks) -> 
     - An OTel span with session/role/criteria attributes
     - A structured trajectory log (user step + agent step with timestamps)
     """
-    session_id = req.session_id or "default-session"
+    # A shared fallback ID would mix the sessions of different visitors.
+    session_id = req.session_id or uuid.uuid4().hex
     tracer = trace.get_tracer(SERVICE_NAME)
 
     with tracer.start_as_current_span("chat.turn") as span:
@@ -248,14 +250,7 @@ async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks) -> 
     # round-trip state to bloat / get dropped, resetting deep_dive_index to 0.
     # The index is preserved; projects are reloaded from cache on the next turn.
     # SQLite gets the full state (projects included) for voice session recovery.
-    client_extra = {k: v for k, v in new_state.extra.items() if k != "projects"}
-    safe_state = {
-        "source": new_state.source,
-        "role": new_state.role,
-        "criteria": new_state.criteria,
-        "memory": new_state.memory,
-        "extra": client_extra,
-    }
+    safe_state = new_state.for_client()
 
     return ChatResponse(
         reply=reply,

@@ -31,7 +31,21 @@ def slugify(text: str) -> str:
     text = re.sub(r"[^\w]+", "_", text)
     return text.strip("_")
 
-def normalize_criteria(raw_list: List[str] | None) -> List[str]:
+# Most criteria a session can hold when the recruiter names them explicitly.
+MAX_CRITERIA = 8
+
+_VARIANT_TO_CANON = {
+    v: canon for canon, variants in VALID_CRITERIA.items() for v in [canon, *variants]
+}
+
+
+def canonical_criterion(text: str) -> str | None:
+    """Canonical key for a known criterion or synonym, else None."""
+    x = text.strip().lower().strip(" .;:,!?")
+    return _VARIANT_TO_CANON.get(x) or _VARIANT_TO_CANON.get(x.replace("-", " "))
+
+
+def normalize_criteria(raw_list: List[str] | None, limit: int = 4) -> List[str]:
     if not raw_list:
         return []
 
@@ -41,20 +55,13 @@ def normalize_criteria(raw_list: List[str] | None) -> List[str]:
         if not c:
             continue
 
-        x = c.strip().lower().strip(" .;:,!?")
-
-        matched = False
-        for canon, variants in VALID_CRITERIA.items():
-            if x == canon or x in variants:
-                cleaned.append(canon)
-                matched = True
-                break
-
-        if matched:
+        canon = canonical_criterion(c)
+        if canon:
+            cleaned.append(canon)
             continue
 
         # If not a known criterion → keep it but normalize safely
-        slug = slugify(x)
+        slug = slugify(c)
         if slug:
             cleaned.append(slug)
 
@@ -66,5 +73,5 @@ def normalize_criteria(raw_list: List[str] | None) -> List[str]:
             seen.add(c)
             result.append(c)
 
-    # Keep max 4 (JD pastes can legitimately have 4 criteria)
-    return result[:4]
+    # Default of 4 suits criteria inferred from a JD; explicit lists pass more.
+    return result[:limit]

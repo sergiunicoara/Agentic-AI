@@ -54,11 +54,11 @@ from fastapi import Request, WebSocket, WebSocketDisconnect
 from google.cloud import texttospeech
 from opentelemetry import trace
 
-from .agent import agent_turn
+from .agent import agent_turn, is_criteria_input
 from .models.state import State
 from .session_store import load_session, save_session
 from .tts_streaming import stream_tts_sentences
-from .turn_state import TurnStateMachine
+from .turn_state import TurnStateMachine, drop_stale_transcripts
 from .voice import _clean_reply
 
 logger = logging.getLogger(__name__)
@@ -336,14 +336,10 @@ async def phone_stream_handler(ws: WebSocket, session_id: str = "phone-default")
 
                     reply_text = _clean_reply(reply_text)
 
-                    # Drain stacked transcripts — keep only freshest
-                    stacked = 0
-                    while transcript_queue.qsize() > 1:
-                        try:
-                            transcript_queue.get_nowait()
-                            stacked += 1
-                        except asyncio.QueueEmpty:
-                            break
+                    # Drain stacked transcripts — keep criteria and the freshest one
+                    stacked = drop_stale_transcripts(
+                        transcript_queue, lambda t: is_criteria_input(ctx["state"], t)
+                    )
                     if stacked:
                         logger.info(
                             "phone: dropped %d stacked transcripts session=%s",

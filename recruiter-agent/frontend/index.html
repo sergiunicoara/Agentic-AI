@@ -253,7 +253,14 @@ document.addEventListener("DOMContentLoaded", function () {
 
   const BACKEND_URL = resolveBackendUrl();
 
-  let sessionId = localStorage.getItem("tourSessionId") || null;
+  // Each browser needs its own ID. "default-session" was once shared by all visitors.
+  let sessionId = localStorage.getItem("tourSessionId");
+  if (!sessionId || sessionId === "default-session") {
+    sessionId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : Date.now().toString(36) + Math.random().toString(36).slice(2);
+    localStorage.setItem("tourSessionId", sessionId);
+  }
   let agentState = null;
 
   function detectSource() {
@@ -678,9 +685,8 @@ document.addEventListener("DOMContentLoaded", function () {
         const actualRate = audioContext.sampleRate;
         console.log("[voice] AudioContext sample_rate:", actualRate);
 
-        const sid = sessionId || "voice-session";
         voiceWs = new WebSocket(
-          VOICE_WS_URL + "?session_id=" + encodeURIComponent(sid) + "&sample_rate=" + actualRate
+          VOICE_WS_URL + "?session_id=" + encodeURIComponent(sessionId) + "&sample_rate=" + actualRate
         );
         voiceWs.binaryType = "arraybuffer";
 
@@ -742,6 +748,7 @@ document.addEventListener("DOMContentLoaded", function () {
             } else if (msg.type === "transcript") {
               addYou(msg.text);
             } else if (msg.type === "reply") {
+              if (msg.state) agentState = msg.state;
               addAI(msg.text);
             } else if (msg.type === "audio_end") {
               finishAudioStream();

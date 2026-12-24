@@ -11,11 +11,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google.cloud import texttospeech
 from opentelemetry import trace
 
-from .agent import agent_turn, agent_turn_stream
+from .agent import agent_turn, agent_turn_stream, is_criteria_input
 from .models.state import State
 from .session_store import load_session, save_session
 from .tts_streaming import _split_sentences, _strip_markdown, stream_tts_sentences
-from .turn_state import TurnStateMachine
+from .turn_state import TurnStateMachine, drop_stale_transcripts
 
 logger = logging.getLogger(__name__)
 
@@ -310,8 +310,13 @@ async def voice_handler(ws: WebSocket, session_id: str, sample_rate: int = 48000
                         span.set_attribute("streaming", True)
                         span.set_attribute("cancelled", was_cancelled)
 
-                    # Send text event AFTER audio (voice mode: audio is primary)
-                    await ws.send_text(json.dumps({"type": "reply", "text": reply}))
+                    # Send text event AFTER audio (voice mode: audio is primary).
+                    # The state keeps the text chat in sync with what was said.
+                    await ws.send_text(json.dumps({
+                        "type": "reply",
+                        "text": reply,
+                        "state": ctx["state"].for_client(),
+                    }))
 
                     if was_cancelled:
                         fsm.on_barge_in(span=span)
@@ -319,14 +324,10 @@ async def voice_handler(ws: WebSocket, session_id: str, sample_rate: int = 48000
                         fsm.on_tts_end(span=span)
 
                     # After TTS completes (or is cancelled), drop any commands that
-                    # stacked up while we were speaking — keep only the freshest one.
-                    stacked = 0
-                    while transcript_queue.qsize() > 1:
-                        try:
-                            transcript_queue.get_nowait()
-                            stacked += 1
-                        except asyncio.QueueEmpty:
-                            break
+                    # stacked up while we were speaking — keep criteria and the freshest one.
+                    stacked = drop_stale_transcripts(
+                        transcript_queue, lambda t: is_criteria_input(ctx["state"], t)
+                    )
                     if stacked:
                         logger.info("dropped %d stacked transcripts after TTS session=%s", stacked, session_id)
 
