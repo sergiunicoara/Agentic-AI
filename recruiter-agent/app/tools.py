@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .utils.criteria_display import humanize_criteria
 from .utils.normalize import VALID_CRITERIA
@@ -255,11 +255,21 @@ def project_evidence(project: Dict[str, Any], criterion: str) -> Optional[str]:
     return None
 
 
-def not_covered_note(labels: List[str]) -> str:
-    """Names criteria the projects don't show, so none is silently ignored."""
+def best_evidence(
+    projects: List[Dict[str, Any]], criterion: str
+) -> Optional[Tuple[str, str]]:
+    """(evidence, project title) from the first project that shows a criterion."""
+    found = [(project_evidence(p, criterion), p.get("title", "")) for p in projects]
+    # A sentence says more than a tag, so tags come last.
+    found = sorted((f for f in found if f[0]), key=lambda f: f[0].startswith(_TAG_EVIDENCE))
+    return found[0] if found else None
+
+
+def ask_sergiu_note(criteria: List[str]) -> str:
+    """Names criteria no project shows, so none is silently ignored."""
     return (
-        f"For **{', '.join(labels)}**, ask me directly and I'll check his CV, "
-        f"e.g. \"What is his experience with {labels[0]}?\""
+        f"For **{', '.join(humanize_criteria(criteria))}**, it's best to ask Sergiu directly: "
+        "these project notes don't cover it."
     )
 
 
@@ -325,16 +335,15 @@ def generate_ats_summary_and_email(
     ) or "Projects list not available."
 
     # Only criteria a project really covers; nothing is claimed for the others.
+    portfolio = [*projects, *(p for p in get_all_projects() if p not in projects)]
     evidence_lines = []
     not_covered = []
     for label, criterion in zip(humanize_criteria(criteria), criteria):
-        found = [(project_evidence(p, criterion), p.get("title", "")) for p in projects]
-        # A sentence says more than a tag, so tags come last.
-        found = sorted((f for f in found if f[0]), key=lambda f: f[0].startswith(_TAG_EVIDENCE))
+        found = best_evidence(portfolio, criterion)
         if found:
-            evidence_lines.append(f"- {label}: {found[0][0]} ({found[0][1]})")
+            evidence_lines.append(f"- {label}: {found[0]} ({found[1]})")
         else:
-            not_covered.append(label)
+            not_covered.append(criterion)
     evidence_text = (
         "What his projects show for your criteria:\n" + "\n".join(evidence_lines) + "\n\n"
         if evidence_lines
@@ -346,7 +355,7 @@ def generate_ats_summary_and_email(
         f"Key criteria: {crit_text}\n\n"
         f"Candidate: Sergiu\n\n"
         f"{evidence_text}"
-        f"{not_covered_note(not_covered) + chr(10) * 2 if not_covered else ''}"
+        f"{ask_sergiu_note(not_covered) + chr(10) * 2 if not_covered else ''}"
         f"Relevant projects:\n"
         f"{projects_list_text}\n\n"
         f"Portfolio: GitHub user 'sergiunicoara', covering agents, RAG, NLP and classic ML.\n"

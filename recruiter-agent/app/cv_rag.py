@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from typing import AsyncGenerator, List, Optional
@@ -12,6 +13,10 @@ import re
 import numpy as np
 from google import genai
 from google.genai import types
+
+from .tools import get_all_projects
+
+logger = logging.getLogger(__name__)
 
 # Embedding model resource name differs by backend: AI Studio requires the
 # "models/" prefix, Vertex AI 404s on it and needs the bare name. Resolved
@@ -24,7 +29,13 @@ GEN_MODEL = "gemini-2.5-flash"          # works for both AI Studio and Vertex AI
 # non-streaming paths used to emit three different spellings of this string,
 # which meant string-matching tests/checks could pass on one path and fail
 # on the other. Every caller must go through this constant.
-NOT_FOUND_MSG = "I couldn't find this information in Sergiu's CV."
+NOT_FOUND_MSG = "I couldn't find this in Sergiu's CV or project notes. It's best to ask him directly."
+
+# The CV is about 6 chunks. Sending fewer once hid his RAG work from the answer.
+_TOP_K = 6
+
+# Shown when Gemini fails, so an outage never reads as a gap in his CV.
+UNAVAILABLE_MSG = "I can't look that up right now. Please try again in a moment."
 
 # Failed-embedding cooldown: if embedding calls fail (bad key, quota, network),
 # don't retry on every single query — that pays a full failed round-trip each
@@ -32,6 +43,7 @@ NOT_FOUND_MSG = "I couldn't find this information in Sergiu's CV."
 _EMBED_RETRY_COOLDOWN_SECS = 60.0
 
 _client: "genai.Client | None" = None
+_client_lock = threading.Lock()
 _rag: Optional["CVRAG"] = None
 
 
@@ -40,6 +52,18 @@ _rag: Optional["CVRAG"] = None
 # ------------------------------------------------------------
 
 def _try_configure_client() -> bool:
+    """Create the shared client once, even when several visitors ask at the same time.
+
+    Without the lock each thread made its own client, and the replaced ones were
+    closed while still in use.
+    """
+    if _client is not None:
+        return True
+    with _client_lock:
+        return _create_client()
+
+
+def _create_client() -> bool:
     """Create Gemini client once; return True if successful, else False.
 
     Tries AI Studio key first; falls back to Vertex AI ADC when the key is
@@ -70,24 +94,36 @@ def _try_configure_client() -> bool:
         return False
 
 
+def _projects_context() -> str:
+    return "\n".join(
+        f"- {p['title']}: {p['summary']} {' '.join(i.rstrip('.') + '.' for i in p['impact'])}"
+        for p in get_all_projects()
+    )
+
+
 def _build_prompt(context: str, question: str) -> str:
     """Prompt shared by query() and query_stream()."""
-    return f"""You are helping a recruiter learn about a candidate, Sergiu, based ONLY on the CV excerpts below.
+    return f"""You are helping a recruiter learn about a candidate, Sergiu, based ONLY on the CV and project notes below.
 
 CV content:
 {context}
+
+His portfolio projects (independent work, not jobs for an employer):
+{_projects_context()}
 
 Question or job description:
 {question}
 
 Instructions:
 - Answer concisely and directly.
-- Use ONLY facts from the CV content above. Never invent or stretch experience.
-- If the CV does not contain the answer, say: "{NOT_FOUND_MSG}"
+- Use ONLY facts from the CV and project notes above. Never invent or stretch experience.
+- His 2005-2016 telecom work was not AI work. Never offer it, or his teaching years, as AI experience.
+- Name the project when a fact comes from one. Do not present projects as paid work or years of experience.
+- If neither contains the answer, say: "{NOT_FOUND_MSG}"
 
 When asked about fit for a role:
-- Start with the requirements the CV supports, one short line of evidence each (under 20 words).
-- Then list the others under "Not mentioned in these CV excerpts". Do not say he lacks them.
+- Start with the requirements the CV or projects support, one short line of evidence each (under 20 words).
+- Then list the others under "Not mentioned in his CV or project notes". Do not say he lacks them.
 - State location and availability as facts, without judging whether they suit the role.
 - Give no overall verdict or rating; the recruiter decides.
 - Do not comment on career gaps, career changes, length of tenure, age or family matters.
@@ -518,12 +554,12 @@ class CVRAG:
             return []
 
         if not self._ensure_embeddings():
-            # No embeddings available
-            return []
+            # Ranking is unavailable; the CV is short enough to send as it is.
+            return self.chunks[:k]
 
         q_vec = _embed_text(question, task_type="retrieval_query")
         if q_vec is None:
-            return []
+            return self.chunks[:k]
 
         if self._embeddings is None:
             return []
@@ -638,15 +674,12 @@ class CVRAG:
             return direct
 
         # 2) Retrieve relevant snippets for general questions.
-        relevant_chunks = self._retrieve_top_k(question, k=3)
-        if not relevant_chunks:
-            return NOT_FOUND_MSG
-
+        relevant_chunks = self._retrieve_top_k(question, k=_TOP_K)
         context = "\n\n---\n\n".join(relevant_chunks)
 
         # 3) If Gemini isn't configured, avoid dumping raw context; be conservative.
         if not _try_configure_client():
-            return NOT_FOUND_MSG
+            return UNAVAILABLE_MSG
 
         prompt = _build_prompt(context, question)
 
@@ -658,8 +691,8 @@ class CVRAG:
             # Fallback if no text field but call succeeded
             return NOT_FOUND_MSG
         except Exception:
-            # Strict fallback: do not leak raw CV chunks
-            return NOT_FOUND_MSG
+            logger.exception("CV question failed")
+            return UNAVAILABLE_MSG
 
     async def query_stream(self, question: str) -> AsyncGenerator[str, None]:
         """
@@ -687,13 +720,9 @@ class CVRAG:
             return
 
         # 2) Vector retrieval
-        relevant_chunks = self._retrieve_top_k(question, k=3)
-        if not relevant_chunks:
-            yield NOT_FOUND_MSG
-            return
-
+        relevant_chunks = self._retrieve_top_k(question, k=_TOP_K)
         if not _try_configure_client():
-            yield NOT_FOUND_MSG
+            yield UNAVAILABLE_MSG
             return
 
         context = "\n\n---\n\n".join(relevant_chunks)
@@ -716,18 +745,22 @@ class CVRAG:
                     if text:
                         loop.call_soon_threadsafe(queue.put_nowait, text)
             except Exception:
-                pass
+                logger.exception("CV question failed (streaming)")
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)  # sentinel
 
         threading.Thread(target=_stream_worker, daemon=True).start()
 
+        answered = False
         try:
             while True:
                 item = await queue.get()
                 if item is None:
                     break
+                answered = True
                 yield item
+            if not answered:
+                yield UNAVAILABLE_MSG
         finally:
             # Fires on normal completion AND on early close (GeneratorExit
             # when the caller stops iterating, e.g. barge-in) — stops the

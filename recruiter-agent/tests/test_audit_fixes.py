@@ -49,7 +49,9 @@ def test_fit_reasons_only_quote_the_project():
     classic_ml = _project("ML-core:classic")
     text = agent._match_criteria_to_project(classic_ml, ["voice_ai", "production_rag", "kubernetes"])
     assert "Deepgram" not in text and "retrieval" not in text
-    assert "Voice AI, Production RAG, Kubernetes" in text  # named, not ignored
+    # Another project shows it: say which. None does: suggest asking him.
+    assert '**Voice AI**: see his project "Production Voice AI Pipeline"' in text
+    assert "For **Kubernetes**, it's best to ask Sergiu directly" in text
 
     for project in STATIC_PROJECTS:
         source = json.dumps(project, ensure_ascii=False).lower()
@@ -64,7 +66,7 @@ def test_recruiter_email_does_not_claim_unproven_criteria():
     assert "cobol" not in out["email"].lower()
     assert "strong alignment" not in out["email"]
     assert "- Voice AI:" in out["email"]
-    assert "For **Cobol**" in out["ats"]  # the recruiter still sees it was heard
+    assert "For **Cobol**, it's best to ask Sergiu" in out["ats"]  # the recruiter still sees it was heard
 
 
 # ── Criteria ──────────────────────────────────────────────────
@@ -203,3 +205,56 @@ def test_page_escapes_replies_and_restricts_the_backend():
 
 def test_links_are_not_read_out():
     assert _strip_markdown("📎 https://github.com/x/y next") == "next"
+
+
+def test_cv_questions_can_use_the_projects():
+    from app.cv_rag import _build_prompt
+
+    prompt = _build_prompt("CV TEXT", "What is his experience with voice AI?")
+    assert "CV TEXT" in prompt and "Production Voice AI Pipeline" in prompt
+    assert "not jobs for an employer" in prompt
+
+
+def test_simultaneous_first_questions_share_one_client(monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app import cv_rag
+
+    made = []
+
+    def make_client(**_):
+        time.sleep(0.05)
+        made.append(1)
+        return object()
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(cv_rag, "_client", None)
+    monkeypatch.setattr(cv_rag.genai, "Client", make_client)
+    with ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(lambda _: cv_rag._try_configure_client(), range(8)))
+    assert len(made) == 1
+
+
+def test_an_outage_is_not_reported_as_missing_from_the_cv(monkeypatch):
+    import asyncio
+
+    from app import cv_rag
+
+    class Broken:
+        class models:
+            @staticmethod
+            def _fail(**_):
+                raise RuntimeError("down")
+
+            embed_content = generate_content = generate_content_stream = _fail
+
+    monkeypatch.setattr(cv_rag, "_client", Broken)
+    rag = cv_rag.CVRAG()
+
+    async def stream():
+        return "".join([c async for c in rag.query_stream("What about voice AI?")])
+
+    assert rag.query("What about voice AI?") == cv_rag.UNAVAILABLE_MSG
+    assert asyncio.run(stream()) == cv_rag.UNAVAILABLE_MSG

@@ -10,8 +10,9 @@ logger = logging.getLogger(__name__)
 
 from .models.state import State
 from .tools import (
+    ask_sergiu_note,
+    best_evidence,
     get_all_projects,
-    not_covered_note,
     project_evidence,
     select_best_projects_for_role,
     generate_ats_summary_and_email,
@@ -279,6 +280,9 @@ def _awaiting_criteria(state: State) -> bool:
     return bool(state.role) and not state.criteria
 
 
+_CV_ANSWER_PREFIX = "Here’s what I found in Sergiu’s CV and projects:\n\n"
+
+
 def answer_from_cv(state: State, user_message: str) -> Optional[Dict[str, Any]]:
     """
     Try to answer recruiter question using CV-RAG.
@@ -296,7 +300,7 @@ def answer_from_cv(state: State, user_message: str) -> Optional[Dict[str, Any]]:
         )
 
         reply = (
-            "Here’s what I found in Sergiu’s CV:\n\n"
+            f"{_CV_ANSWER_PREFIX}"
             f"{answer}"
         )
 
@@ -331,10 +335,14 @@ def _match_criteria_to_project(project: Dict[str, Any], criteria: List[str]) -> 
         evidence = project_evidence(project, criterion)
         if evidence:
             lines.append(f"- **{label}**: {evidence}")
+            continue
+        elsewhere = best_evidence(get_all_projects(), criterion)
+        if elsewhere:
+            lines.append(f"- **{label}**: see his project \"{elsewhere[1]}\"")
         else:
-            not_covered.append(label)
+            not_covered.append(criterion)
     if not_covered:
-        lines.append(f"- {not_covered_note(not_covered)}")
+        lines.append(f"- {ask_sergiu_note(not_covered)}")
     return "\n".join(lines)
 
 
@@ -1174,7 +1182,7 @@ async def agent_turn_stream(
         rag = get_cv_rag()
         if hasattr(rag, "query_stream"):
             # Prefix matches the synchronous answer_from_cv() framing
-            prefix = "Here’s what I found in Sergiu’s CV:\n\n"
+            prefix = _CV_ANSWER_PREFIX
             yield prefix
             full_answer = ""
             try:

@@ -100,7 +100,7 @@ Browser (index.html)
 │  judge.py          faithfulness / relevancy / factuality 0.0–1.0   │
 │  critic_agent.py   A2A → judge via MCP, PASS/FAIL + session agg.   │
 │  run_eval.py        15 golden cases → 14/15 pass, 4.7/5 avg        │
-│  pytest tests/      149 unit + regression tests                   │
+│  pytest tests/      152 unit + regression tests                   │
 │                                                                      │
 │  Langfuse: @observe(as_type="generation") on judge calls            │
 │            scores logged per trace (faithfulness/relevancy/factual) │
@@ -154,7 +154,7 @@ Three separate test/eval layers, each with its own live-runnable script:
 
 | Layer | Script | Count | Result |
 |---|---|---|---|
-| Unit + regression tests | `pytest tests/` | 149 tests | 149 passed |
+| Unit + regression tests | `pytest tests/` | 152 tests | 152 passed |
 | Golden routing/RAG eval | `python run_eval.py <url>` | 15 cases | 14/15 pass, 4.7/5 avg score (25 Dec 2026, local copy; judge scores vary between runs) |
 | A2A judge table (`/a2a/validate`) | `python eval/run_eval_table.py` | 6 cases | not re-verified this pass — see note below |
 
@@ -197,7 +197,7 @@ python -m pytest tests/ -q
 | **Voice TTS** | Google Cloud Neural2-D (sentence-level streaming, free tier) |
 | **LLM** | Gemini 2.5 Flash (`google-genai`) |
 | **Embeddings** | `text-embedding-004` (AI Studio or Vertex AI ADC fallback) |
-| **Evaluation** | LLM-as-Judge + 15 golden cases (14/15 pass) + 149 pytest tests |
+| **Evaluation** | LLM-as-Judge + 15 golden cases (14/15 pass) + 152 pytest tests |
 | **LLM Observability** | Langfuse (traces, scores, generations) |
 | **Infra Observability** | OpenTelemetry → Cloud Trace + structured logs |
 | **A2A / MCP** | Critic Agent + MCP tool registry (4 named tools) |
