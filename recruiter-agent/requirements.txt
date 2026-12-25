@@ -45,3 +45,6 @@ aiortc>=1.9.0
 # Session store — Redis backend (optional; falls back to SQLite if REDIS_URL not set)
 # hiredis is the C-extension parser (4x faster); plain redis works without it
 redis>=5.0.0
+
+# Indirect dependency; older versions have CVE-2026-114605 and CVE-2026-128089
+dnspython>=2.9.2

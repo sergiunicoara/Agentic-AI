@@ -1,4 +1,4 @@
-"""Protection for internal, cost-bearing API endpoints."""
+"""Protection for cost-bearing endpoints: internal keys, Twilio signatures, visitor limits."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ import os
 import threading
 import time
 from collections import defaultdict, deque
-from typing import Deque, Dict
+from contextlib import contextmanager
+from typing import Deque, Dict, Iterator
 
 from fastapi import HTTPException, Request, status
+from starlette.requests import HTTPConnection
 
 from .session_store import _get_redis
 
@@ -96,3 +98,85 @@ async def require_internal_access(request: Request) -> None:
                 headers={"Retry-After": "60"},
             )
         attempts.append(now)
+
+
+# ------------------------------------------------------------
+# Public demo limits. Per instance, so the real ceiling is this times the
+# maximum number of Cloud Run instances.
+# ------------------------------------------------------------
+
+CHAT_PER_MINUTE = 30
+VOICE_PER_MINUTE = 6
+MAX_VOICE_SESSIONS = 10
+_MAX_TRACKED_VISITORS = 10_000
+_voice_sessions = 0
+
+
+def _client_ip(conn: HTTPConnection) -> str:
+    # Cloud Run appends the real address last; earlier entries can be forged.
+    forwarded = conn.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    return forwarded or (conn.client.host if conn.client else "unknown")
+
+
+def within_public_limit(conn: HTTPConnection, scope: str, per_minute: int) -> bool:
+    """Count one use by this visitor; False when they are over the limit."""
+    now = time.monotonic()
+    with _lock:
+        if len(_requests) > _MAX_TRACKED_VISITORS:
+            for key in [k for k, v in _requests.items() if not v or v[-1] <= now - 60.0]:
+                del _requests[key]
+        uses = _requests[f"public:{scope}:{_client_ip(conn)}"]
+        while uses and uses[0] <= now - 60.0:
+            uses.popleft()
+        if len(uses) >= per_minute:
+            return False
+        uses.append(now)
+        return True
+
+
+async def limit_chat(request: Request) -> None:
+    if not within_public_limit(request, "chat", CHAT_PER_MINUTE):
+        raise HTTPException(status_code=429, detail="Too many messages", headers={"Retry-After": "60"})
+
+
+async def limit_voice(request: Request) -> None:
+    if not within_public_limit(request, "voice", VOICE_PER_MINUTE):
+        raise HTTPException(status_code=429, detail="Too many calls", headers={"Retry-After": "60"})
+
+
+@contextmanager
+def voice_slot(conn: HTTPConnection) -> Iterator[bool]:
+    """Yields False when this visitor, or the server, has too many voice sessions."""
+    global _voice_sessions
+    allowed = within_public_limit(conn, "voice", VOICE_PER_MINUTE)
+    with _lock:
+        allowed = allowed and _voice_sessions < MAX_VOICE_SESSIONS
+        _voice_sessions += allowed
+    try:
+        yield allowed
+    finally:
+        with _lock:
+            _voice_sessions -= allowed
+
+
+# ------------------------------------------------------------
+# Twilio
+# ------------------------------------------------------------
+
+def twilio_configured() -> bool:
+    return bool(os.environ.get("TWILIO_AUTH_TOKEN", "").strip())
+
+
+async def require_twilio(request: Request) -> None:
+    """Accept only webhooks signed with this account's Twilio token."""
+    if not twilio_configured():
+        raise HTTPException(status_code=503, detail="Phone calls are not configured")
+    from twilio.request_validator import RequestValidator
+
+    base = os.environ.get("PUBLIC_URL", "").rstrip("/") or f"https://{request.headers.get('host', '')}"
+    url = base + request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    valid = RequestValidator(os.environ["TWILIO_AUTH_TOKEN"].strip()).validate(
+        url, dict(await request.form()), request.headers.get("X-Twilio-Signature", "")
+    )
+    if not valid:
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")

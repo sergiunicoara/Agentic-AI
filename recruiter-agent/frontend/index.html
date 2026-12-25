@@ -110,7 +110,7 @@
                 <li>ATS-style summaries + recruiter email drafts on demand</li>
                 <li>CV Q&amp;A via RAG — skills, certs, location, availability</li>
                 <li>~430ms measured agent+TTS time-to-first-audio on Cloud Run · deterministic routing, no LLM in hot path</li>
-                <li>LLM-as-Judge CI (100% pass, 5.0/5 avg) · Critic A2A · MCP tools · OTel every turn</li>
+                <li>LLM-as-Judge evaluation on 15 golden cases · Critic agent (A2A) · MCP tools · OTel tracing</li>
               </ul>
             </div>
 
@@ -241,7 +241,17 @@ document.addEventListener("DOMContentLoaded", function () {
     const defaultBackend = "https://recruiter-agent-6ngnig6aua-ew.a.run.app/chat";
 
     if (override) {
-      return new URL(override, window.location.href).toString();
+      const url = new URL(override, window.location.href);
+      // Any other address could show visitors a fake recruiter, or listen in.
+      const localPage = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+      const localBackend = ["localhost", "127.0.0.1"].includes(url.hostname);
+      if (
+        url.origin === window.location.origin ||
+        url.origin === new URL(defaultBackend).origin ||
+        (localPage && localBackend)
+      ) {
+        return url.toString();
+      }
     }
 
     if (/\.run\.app$/i.test(window.location.hostname)) {
@@ -290,7 +300,11 @@ document.addEventListener("DOMContentLoaded", function () {
           ? "bg-slate-800/90 text-slate-50 border border-slate-700/80"
           : "bg-sky-500/10 text-slate-100 border border-sky-500/40");
 
+      // Escape first: only the tags added below may reach the page.
       bubble.innerHTML = String(text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
         .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
         .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
         .replace(/`([^`\n]+)`/g, "$1")
@@ -346,6 +360,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
       thinking.remove();
 
+      if (res.status === 429) {
+        ui.addAI("You're sending messages very quickly. Please wait a minute and try again.");
+        return;
+      }
       if (!res.ok) {
         ui.addAI("⚠️ Something went wrong. Please try again.");
         return;
@@ -383,9 +401,9 @@ document.addEventListener("DOMContentLoaded", function () {
     window._pageChat = { addAI, addYou };
 
     addAI(
-      "Hi! I'm Sergiu's AI recruiter agent.<br><br>" +
-        "Tell me the role you're hiring for — or paste a full job description.<br>" +
-        "E.g. <b>Lead AI Engineer</b>, <b>Senior ML Engineer</b>, <b>Voice AI Engineer</b>.<br><br>" +
+      "Hi! I'm Sergiu's AI recruiter agent.\n\n" +
+        "Tell me the role you're hiring for — or paste a full job description.\n" +
+        "E.g. **Lead AI Engineer**, **Senior ML Engineer**, **Voice AI Engineer**.\n\n" +
         "You can also hit the mic button to speak your requirements directly."
     );
 
@@ -473,15 +491,10 @@ document.addEventListener("DOMContentLoaded", function () {
     let streamingAudioUrl = null;
     let autoSpeak = false;
 
-    function stripHtml(html) {
-      const el = document.createElement("div");
-      el.innerHTML = html;
-      return el.textContent || el.innerText || "";
-    }
-
     function stripMarkdown(text) {
       return text
         .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, "") // emoji are read out by name
+        .replace(/https?:\/\/\S+/g, "")      // nobody wants a link read out
         .replace(/#{1,6}\s*/g, "")          // ### headings
         .replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1")  // **bold** / *italic*
         .replace(/`([^`]+)`/g, "$1")         // `code`
@@ -502,10 +515,10 @@ document.addEventListener("DOMContentLoaded", function () {
       });
     }
 
-    window._voiceSpeak = function (htmlText) {
+    window._voiceSpeak = function (text) {
       if (!window.speechSynthesis) return;
       window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(stripMarkdown(stripHtml(htmlText)));
+      const utter = new SpeechSynthesisUtterance(stripMarkdown(text));
       utter.rate = 1.05;
       utter.onstart = function () {
         ttsPlaying = true;   // mute mic so speaker output isn't transcribed

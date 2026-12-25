@@ -1,7 +1,7 @@
 # Sergiu – AI Recruiter Tour Agent
 ### Production Voice AI + Multi-Agent System
 
-AI Recruiter is an autonomous voice-first agent that represents a candidate's portfolio to recruiters in real time. Recruiters call in over PSTN or browser voice, where a deterministic multi-agent pipeline extracts the target role, answers CV questions via RAG, ranks relevant projects, and generates ATS-ready summaries — with every reply scored by an LLM-as-a-Judge critic, deployed on Google Cloud Run.
+AI Recruiter is an autonomous voice-first agent that represents a candidate's portfolio to recruiters in real time. Recruiters call in over PSTN or browser voice, where a deterministic multi-agent pipeline extracts the target role, answers CV questions via RAG, ranks relevant projects, and generates ATS-ready summaries. An LLM-as-a-Judge critic can score replies (off in the public demo). Deployed on Google Cloud Run.
 
 **Live:** https://recruiter-agent-969006882005.europe-west1.run.app
 
@@ -19,9 +19,9 @@ AI Recruiter is an autonomous voice-first agent that represents a candidate's po
 - **Continuous conversation** — one mic press opens a persistent session; Deepgram auto-detects utterance end, agent responds, TTS streams back. No push-to-talk.
 - **CV RAG** — Gemini `text-embedding-004` embeddings over the candidate CV for recruiter Q&A (phone, certifications, location, skills)
 - **ATS outputs** — role-matched project deep dives, ATS-style summaries, recruiter email drafts
-- **Post-call summaries** — structured interview summary per session (`role_fit_score`, strengths, concerns, recommendation) via `GET /session/{id}/summary`
+- **Post-call summaries** — structured interview summary per session (`role_fit_score`, strengths, concerns, recommendation) via `GET /session/{id}/summary` (needs the internal API key)
 - **Guardrails** — PII redaction (email/phone/SSN/card) on the logging path + topic enforcement that deflects off-topic messages before they reach the agent
-- **LLM-as-Judge** — multi-metric eval per turn: faithfulness, relevancy, factuality (0.0–1.0 each). See Evaluation Results below for the three separate test/eval layers and their current counts.
+- **LLM-as-Judge** — multi-metric eval, on demand or per turn with `AUTO_VALIDATE_REPLIES=true`: faithfulness, relevancy, factuality (0.0–1.0 each). See Evaluation Results below for the three separate test/eval layers and their current counts.
 - **Critic Agent (A2A)** — autonomous critic calls the judge via MCP tool interface, issues PASS/FAIL verdicts, tracks session-level quality
 - **MCP tool registry** — standard JSON-RPC MCP methods at `/mcp` (`initialize`, `tools/list`, `tools/call`), with protected legacy discovery/dispatch endpoints
 - **Langfuse tracing** — every agent turn and judge call traced with input/output/scores in Langfuse dashboard
@@ -82,17 +82,14 @@ Browser (index.html)
 ┌──────▼──────┐   ┌────────▼──────────────────────────┐
 │  cv_rag.py  │   │            tools.py                │
 │             │   │                                    │
-│  Gemini     │   │  STATIC_PROJECTS (priority):       │
+│  Gemini     │   │  STATIC_PROJECTS (curated):        │
 │  embeddings │   │  • Production Voice AI Pipeline    │
 │  text-004   │   │  • Agent Observability Dashboard   │
 │             │   │  • GraphRAG + RAGAS Pipeline       │
 │  Chunk CV   │   │  • AI Engineering Workflow Toolkit │
 │  Cosine sim │   │  • AI-Native Data Platform         │
 │  Gemini gen │   │                                    │
-└─────────────┘   │  GitHub-backed (TTL 6h):           │
-                  │  github_portfolio.py               │
-                  │  → README.md files, depth ≤ 1     │
-                  │  → system files + code filtered    │
+└─────────────┘   │  Fit reasons quote the project     │
                   │                                    │
                   │  ATS summary + email draft         │
                   └────────────────────────────────────┘
@@ -102,8 +99,8 @@ Browser (index.html)
 │                                                                      │
 │  judge.py          faithfulness / relevancy / factuality 0.0–1.0   │
 │  critic_agent.py   A2A → judge via MCP, PASS/FAIL + session agg.   │
-│  run_eval.py        15 golden cases → 15/15 pass, 5.0/5 avg        │
-│  pytest tests/      67 unit + regression tests                    │
+│  run_eval.py        15 golden cases → 14/15 pass, 4.7/5 avg        │
+│  pytest tests/      149 unit + regression tests                   │
 │                                                                      │
 │  Langfuse: @observe(as_type="generation") on judge calls            │
 │            scores logged per trace (faithfulness/relevancy/factual) │
@@ -157,11 +154,11 @@ Three separate test/eval layers, each with its own live-runnable script:
 
 | Layer | Script | Count | Result |
 |---|---|---|---|
-| Unit + regression tests | `pytest tests/` | 67 tests | 67 passed |
-| Golden routing/RAG eval | `python run_eval.py <url>` | 15 cases | 15/15 pass, 5.0/5 avg score |
+| Unit + regression tests | `pytest tests/` | 149 tests | 149 passed |
+| Golden routing/RAG eval | `python run_eval.py <url>` | 15 cases | 14/15 pass, 4.7/5 avg score (25 Dec 2026, local copy; judge scores vary between runs) |
 | A2A judge table (`/a2a/validate`) | `python eval/run_eval_table.py` | 6 cases | not re-verified this pass — see note below |
 
-The middle row (`run_eval.py` / `ops/eval_data.json`) is the one this session actually fixed and re-verified live: the judge client had no Vertex AI ADC fallback, so on Cloud Run every non-trivial judge call 400'd and every score collapsed to a hardcoded 3.0/mixed default — visible as 0% pass rate before the fix, 15/15 with a 5.0 avg after.
+The middle row (`run_eval.py` / `ops/eval_data.json`) is the one this session actually fixed and re-verified live: the judge client had no Vertex AI ADC fallback, so on Cloud Run every non-trivial judge call 400'd and every score collapsed to a hardcoded 3.0/mixed default — visible as 0% pass rate before the fix. The table below is from an older run of the 6-case script.
 
 ```
 LLM-as-a-Judge Evaluation  |  Recruiter Agent  |  Golden Dataset
@@ -200,7 +197,7 @@ python -m pytest tests/ -q
 | **Voice TTS** | Google Cloud Neural2-D (sentence-level streaming, free tier) |
 | **LLM** | Gemini 2.5 Flash (`google-genai`) |
 | **Embeddings** | `text-embedding-004` (AI Studio or Vertex AI ADC fallback) |
-| **Evaluation** | LLM-as-Judge + 15 golden cases (15/15 pass) + 67 pytest tests |
+| **Evaluation** | LLM-as-Judge + 15 golden cases (14/15 pass) + 149 pytest tests |
 | **LLM Observability** | Langfuse (traces, scores, generations) |
 | **Infra Observability** | OpenTelemetry → Cloud Trace + structured logs |
 | **A2A / MCP** | Critic Agent + MCP tool registry (4 named tools) |
@@ -208,7 +205,7 @@ python -m pytest tests/ -q
 | **Guardrails** | PII redaction + topic enforcement (`guardrails.py`) |
 | **Session state** | Redis (`REDIS_URL`, 24h TTL) → SQLite fallback (`/tmp/sessions.db`) |
 | **Frontend** | Vanilla JS — text chat + WebSocket voice pipeline |
-| **Deployment** | Google Cloud Run (`--timeout=3600 --min-instances=1` for WebSocket sessions) |
+| **Deployment** | Google Cloud Run (`--timeout=1800 --min-instances=0 --max-instances=3`) |
 
 ---
 
@@ -330,7 +327,6 @@ recruiter-agent/
 │   ├── voice_livekit.py          LiveKit Agents adapter (optional, guarded import)
 │   ├── cv_rag.py                 CV vector search / RAG (Gemini embeddings + query_stream)
 │   ├── tools.py                  Project ranking, static projects, ATS generation
-│   ├── github_portfolio.py       Live GitHub portfolio loader (TTL-cached, depth ≤ 1)
 │   ├── critic_agent.py           Critic Agent (A2A validator, PASS/FAIL verdicts)
 │   ├── judge.py                  LLM-as-Judge (@observe as_type=generation)
 │   ├── mcp.py                    MCP tool registry + dispatcher
@@ -373,10 +369,10 @@ Open `http://localhost:8080`.
 
 ```bash
 gcloud run deploy recruiter-agent --source . --region europe-west1 \
-  --allow-unauthenticated --timeout=3600 --min-instances=1
+  --allow-unauthenticated --timeout=1800 --min-instances=0 --max-instances=3
 ```
 
-`--timeout=3600` keeps long voice WebSocket sessions alive; `--min-instances=1` avoids cold-start latency on the first call.
+`--timeout=1800` allows voice sessions of up to 30 minutes (the default cuts them at 5); `--max-instances=3` caps the cost. Set `--min-instances=1` to avoid cold starts, at a fixed monthly cost.
 
 **Required secrets:**
 - `GOOGLE_API_KEY` — Gemini API key (optional; without it the app uses Vertex AI through Google Cloud credentials, as Cloud Run does)

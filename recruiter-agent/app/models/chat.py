@@ -1,14 +1,15 @@
 # app/models/chat.py
 
-from pydantic import BaseModel
-from typing import Optional, Any
+from typing import Any, Dict, Optional
+
+from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
     session_id: Optional[str] = None
-    message: str
+    message: str = Field(max_length=20_000)  # room for a long job description
     source: Optional[str] = None   # e.g. "github", "linkedin", "demo"
-    state: Optional[Any] = None    # <-- added for stateful chat
+    state: Optional[Dict[str, Any]] = None    # <-- added for stateful chat
 
 
 class ChatResponse(BaseModel):

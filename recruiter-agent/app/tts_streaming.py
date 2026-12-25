@@ -25,6 +25,7 @@ Send = Callable[[bytes], Awaitable[None]]
 _MD_STRIP = re.compile(r"\*{1,2}([^*]+)\*{1,2}|`([^`]+)`|#{1,6}\s*")
 
 
+_URL_RE = re.compile(r"https?://\S+")  # nobody wants a link read out
 _EMOJI_RE = re.compile(
     "[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
     "\U0001F700-\U0001F77F\U0001F780-\U0001F7FF\U0001F800-\U0001F8FF"
@@ -35,7 +36,7 @@ _EMOJI_RE = re.compile(
 
 
 def _strip_markdown(text: str) -> str:
-    text = _EMOJI_RE.sub("", text)
+    text = _URL_RE.sub("", _EMOJI_RE.sub("", text))
     text = _MD_STRIP.sub(lambda m: m.group(1) or m.group(2) or "", text)
     return text.strip()
 

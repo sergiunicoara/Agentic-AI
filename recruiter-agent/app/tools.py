@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from typing import List, Dict, Any, Optional
-import logging
-import os
-import time
+import re
+from typing import Any, Dict, List, Optional
 
-from .github_portfolio import load_github_projects
-
-logger = logging.getLogger(__name__)
+from .utils.criteria_display import humanize_criteria
+from .utils.normalize import VALID_CRITERIA
 
 
 # ============================================================
-# STATIC FALLBACK PROJECTS (all real repos, used if GitHub fails)
+# PORTFOLIO
+#
+# Curated by hand. Loading every Markdown file from GitHub once presented
+# recording scripts and notes to recruiters as projects. Add new work here.
 # ============================================================
 
 STATIC_PROJECTS: List[Dict[str, Any]] = [
@@ -80,7 +80,7 @@ STATIC_PROJECTS: List[Dict[str, Any]] = [
             "Barge-in via RMS VAD — user interrupts TTS mid-sentence instantly",
             "Silence keepalive prevents Deepgram timeout during TTS playback",
             "OTel span per voice turn: transcript len, reply len, session_id",
-            "Critic agent scores every reply on faithfulness, relevancy, factuality",
+            "Critic agent can score replies on faithfulness, relevancy and factuality",
             "MCP tool endpoints enable agent-to-agent discovery and validation",
         ],
         "tags": [
@@ -220,88 +220,47 @@ STATIC_PROJECTS: List[Dict[str, Any]] = [
 ]
 
 
-# ============================================================
-# GITHUB-BACKED PROJECT LOADING + TTL CACHE
-# ============================================================
-
-_CACHE: Optional[Dict[str, Any]] = None
-_CACHE_TTL_SECONDS = int(os.getenv("PORTFOLIO_TTL_SECONDS", "21600"))  # 6h
-
-
-def _is_cache_valid() -> bool:
-    if not _CACHE:
-        return False
-    ts = _CACHE.get("timestamp", 0)
-    return (time.time() - ts) < _CACHE_TTL_SECONDS
-
-
-def _set_cache(projects: List[Dict[str, Any]]) -> None:
-    global _CACHE
-    _CACHE = {"timestamp": time.time(), "projects": projects}
-
-
-def _merge_with_static_projects(
-    dynamic_projects: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """
-    Ensure static projects are available as fallback + extra signals,
-    without duplicating IDs.
-    """
-    if not dynamic_projects:
-        return STATIC_PROJECTS
-
-    dynamic_ids = {p.get("id") for p in dynamic_projects}
-    merged = list(dynamic_projects)
-
-    for sp in STATIC_PROJECTS:
-        if sp.get("id") not in dynamic_ids:
-            merged.append(sp)
-
-    return merged
-
-
 def get_all_projects() -> List[Dict[str, Any]]:
-    """
-    Main access point for the agent:
-    - Uses cached GitHub-backed projects if fresh
-    - On miss/expiry: reloads from GitHub
-    - Always returns *something* (falls back to STATIC_PROJECTS)
-    """
-    global _CACHE
-
-    if _is_cache_valid():
-        return _CACHE["projects"]
-
-    try:
-        gh_projects = load_github_projects()
-        projects = _merge_with_static_projects(gh_projects)
-        if not projects:
-            logger.warning("GitHub returned no projects, using static fallback.")
-            projects = STATIC_PROJECTS
-    except Exception as e:
-        logger.warning("GitHub project loading failed, using static fallback: %s", e)
-        projects = STATIC_PROJECTS
-
-    _set_cache(projects)
-    return projects
+    return STATIC_PROJECTS
 
 
-def force_refresh_portfolio() -> int:
-    """
-    Explicit refresh, used by /admin/refresh-portfolio.
-    Returns the number of projects now in cache.
-    """
-    try:
-        gh_projects = load_github_projects()
-        projects = _merge_with_static_projects(gh_projects)
-        if not projects:
-            projects = STATIC_PROJECTS
-    except Exception as e:
-        logger.warning("Force-refresh failed, using static projects: %s", e)
-        projects = STATIC_PROJECTS
+# ============================================================
+# EVIDENCE: what a project really says about a criterion
+# ============================================================
 
-    _set_cache(projects)
-    return len(projects)
+_TAG_EVIDENCE = "part of this project's stack"
+# Synonyms that are fine for reading a request but too loose to prove anything.
+_NOT_EVIDENCE = {"end-to-end", "end to end", "audio", "leading", "fast response"}
+
+
+def _criterion_pattern(criterion: str) -> "re.Pattern[str]":
+    terms = {criterion, *VALID_CRITERIA.get(criterion, [])} - _NOT_EVIDENCE
+    alternatives = "|".join(
+        r"[\s_/-]*".join(re.escape(word) for word in re.split(r"[\s_/-]+", term) if word)
+        for term in sorted(terms, key=len, reverse=True)
+    )
+    return re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)", re.IGNORECASE)
+
+
+def project_evidence(project: Dict[str, Any], criterion: str) -> Optional[str]:
+    """The project's own words on a criterion, or None if it says nothing."""
+    pattern = _criterion_pattern(criterion)
+    summary = re.split(r"(?<=[.!?])\s+", project.get("summary", ""))
+    for text in [*(project.get("impact") or []), *summary]:
+        if pattern.search(text):
+            return text.strip()
+    for tag in project.get("tags", []):
+        if pattern.fullmatch(tag):
+            return f"{_TAG_EVIDENCE} ({tag.replace('_', ' ')})"
+    return None
+
+
+def not_covered_note(labels: List[str]) -> str:
+    """Names criteria the projects don't show, so none is silently ignored."""
+    return (
+        f"For **{', '.join(labels)}**, ask me directly and I'll check his CV, "
+        f"e.g. \"What is his experience with {labels[0]}?\""
+    )
 
 
 # ============================================================
@@ -313,38 +272,11 @@ def score_project_for_role_and_criteria(
     role: str,
     criteria: List[str],
 ) -> int:
-    """
-    Simple heuristic scoring:
-    - +5 if a criterion word appears in tags or summary
-    - +4 if the role keyword appears in title/summary
-    - +2 if any token from role appears in tags or summary
-    """
-    score = 0
-    crit_text = " ".join(criteria).lower()
-    proj_text = (
-        f"{project.get('title','')} "
-        f"{project.get('summary','')} "
-        f"{' '.join(project.get('tags', []))}"
-    ).lower()
-    title_text = project.get("title", "").lower()
-
-    # Match criteria words
-    for token in crit_text.split():
-        if token and token in proj_text:
-            score += 5
-
-    # Match complete role phrase roughly
-    if role and role.lower() in proj_text:
-        score += 4
-
-    # Match role tokens
-    for token in role.lower().split():
-        if token and token in title_text:
-            score += 4
-        elif token and token in proj_text:
-            score += 2
-
-    return score
+    """+5 for each criterion the project shows, +1 for each role word in its title."""
+    title = set(re.findall(r"\w+", project.get("title", "").lower()))
+    return 5 * sum(project_evidence(project, c) is not None for c in criteria) + len(
+        title & set(role.lower().split())
+    )
 
 
 # ============================================================
@@ -354,7 +286,6 @@ def score_project_for_role_and_criteria(
 def select_best_projects_for_role(role: str, criteria: List[str]) -> List[Dict[str, Any]]:
     """
     Returns the top 2–3 relevant projects (full dicts) based on scoring.
-    Grounded in real GitHub repos where possible.
     """
     projects = get_all_projects()
     scored = []
@@ -388,34 +319,47 @@ def generate_ats_summary_and_email(
       - Recruiter follow-up email draft
     using grounded project information.
     """
-    crit_text = ", ".join(criteria) if criteria else "the key requirements"
+    crit_text = ", ".join(humanize_criteria(criteria)) or "the key requirements"
+    projects_list_text = "\n".join(
+        f"- {p.get('title', '(untitled)')} → {p.get('summary', '')}" for p in projects
+    ) or "Projects list not available."
 
-    proj_lines = []
-    for p in projects:
-        proj_lines.append(f"- {p.get('title','(untitled)')} → {p.get('summary','')}")
-
-    projects_list_text = "\n".join(proj_lines) if proj_lines else "Projects list not available."
+    # Only criteria a project really covers; nothing is claimed for the others.
+    evidence_lines = []
+    not_covered = []
+    for label, criterion in zip(humanize_criteria(criteria), criteria):
+        found = [(project_evidence(p, criterion), p.get("title", "")) for p in projects]
+        # A sentence says more than a tag, so tags come last.
+        found = sorted((f for f in found if f[0]), key=lambda f: f[0].startswith(_TAG_EVIDENCE))
+        if found:
+            evidence_lines.append(f"- {label}: {found[0][0]} ({found[0][1]})")
+        else:
+            not_covered.append(label)
+    evidence_text = (
+        "What his projects show for your criteria:\n" + "\n".join(evidence_lines) + "\n\n"
+        if evidence_lines
+        else ""
+    )
 
     ats_text = (
         f"Role: {role}\n"
         f"Key criteria: {crit_text}\n\n"
         f"Candidate: Sergiu\n\n"
-        f"Summary:\n"
-        f"- Strong hands-on experience across ML and Generative AI projects.\n"
-        f"- Portfolio hosted on GitHub under the user 'sergiunicoara', with projects "
-        f"covering agents, RAG, NLP, and classic ML.\n"
-        f"- Relevant projects:\n"
-        f"{projects_list_text}\n"
+        f"{evidence_text}"
+        f"{not_covered_note(not_covered) + chr(10) * 2 if not_covered else ''}"
+        f"Relevant projects:\n"
+        f"{projects_list_text}\n\n"
+        f"Portfolio: GitHub user 'sergiunicoara', covering agents, RAG, NLP and classic ML.\n"
     )
 
     email_text = (
         f"Hi,\n\n"
-        f"I reviewed Sergiu's profile for the {role} opening.\n\n"
-        f"He shows strong alignment with the role, especially in: {crit_text}.\n\n"
-        f"Some relevant projects:\n"
+        f"I looked at Sergiu's profile for the {role} opening.\n\n"
+        f"{evidence_text}"
+        f"Relevant projects:\n"
         f"{projects_list_text}\n\n"
         f"All projects are available on GitHub under the username 'sergiunicoara'.\n\n"
-        f"I recommend moving him forward to the next interview stage.\n\n"
+        f"I suggest an interview to go through these projects with him.\n\n"
         f"Best,\n"
         f"Your AI recruiter agent"
     )

@@ -59,7 +59,7 @@ $IMAGE = "$AR_REPO" + ":" + "$TAG"
 
 $PORT    = 8080
 $MEMORY  = "1Gi"
-$TIMEOUT = 300
+$TIMEOUT = 1800  # seconds; also the longest possible voice call
 
 Write-Host ""
 Write-Host "--------- CONFIG ---------"
@@ -134,9 +134,10 @@ gcloud run deploy $SERVICE `
     --memory $MEMORY `
     --timeout $TIMEOUT `
     --min-instances 0 `
+    --max-instances 3 `
     --cpu-throttling `
     --set-secrets "DEEPGRAM_API_KEY=DEEPGRAM_API_KEY:latest,ELEVENLABS_API_KEY=ELEVENLABS_API_KEY:latest,INTERNAL_API_KEY=INTERNAL_API_KEY:latest" `
-    --set-env-vars "AUTO_VALIDATE_REPLIES=true,INTERNAL_API_RATE_LIMIT_PER_MINUTE=30"
+    --set-env-vars "AUTO_VALIDATE_REPLIES=false,INTERNAL_API_RATE_LIMIT_PER_MINUTE=30"
 CheckExit "Cloud Run deployment"
 
 # ==================================================

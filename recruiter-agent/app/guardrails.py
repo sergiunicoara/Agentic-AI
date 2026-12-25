@@ -43,6 +43,15 @@ def redact_pii(text: str) -> str:
 
 # ── Topic enforcement ──────────────────────────────────────────────────────────
 
+# Words that make a message about hiring, whatever industry it mentions:
+# "a food delivery company hiring an engineer" is not off-topic.
+_HIRING_RE = re.compile(
+    r"\b(?:hir(?:e|es|ing)|roles?|engineers?|developers?|scientists?|researchers?|candidates?|"
+    r"jobs?|positions?|experienced?|skills?|teams?|compan(?:y|ies)|startups?|"
+    r"responsibilit(?:y|ies)|requirements?|criteri(?:on|a)|recruit\w*|sergiu|he|him|his)\b",
+    re.IGNORECASE,
+)
+
 _RECRUITING_KEYWORDS = [
     "hire", "hiring", "role", "engineer", "developer", "scientist",
     "candidate", "job", "position", "experience", "skill", "skills", "project",
@@ -97,7 +106,10 @@ def check_topic(message: str) -> Tuple[bool, str]:
     if len(msg) <= 20:
         return True, ""
 
-    # Hard off-topic pattern match
+    if _HIRING_RE.search(msg):
+        return True, ""
+
+    # Off-topic pattern match
     if _OFF_TOPIC_RE.search(msg):
         return False, _DEFLECTION
 

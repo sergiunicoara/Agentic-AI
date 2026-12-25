@@ -16,7 +16,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
 
       - name: Install dependencies
         run: |
@@ -68,8 +68,9 @@ jobs:
             --allow-unauthenticated \
             --port 8080 \
             --memory 1Gi \
-            --timeout 300 \
+            --timeout 1800 \
             --min-instances 0 \
+            --max-instances 3 \
             --cpu-throttling \
             --set-secrets "DEEPGRAM_API_KEY=DEEPGRAM_API_KEY:latest,ELEVENLABS_API_KEY=ELEVENLABS_API_KEY:latest,INTERNAL_API_KEY=INTERNAL_API_KEY:latest" \
-            --set-env-vars "AUTO_VALIDATE_REPLIES=true,INTERNAL_API_RATE_LIMIT_PER_MINUTE=30"
+            --set-env-vars "AUTO_VALIDATE_REPLIES=false,INTERNAL_API_RATE_LIMIT_PER_MINUTE=30"

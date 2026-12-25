@@ -11,6 +11,8 @@ logger = logging.getLogger(__name__)
 from .models.state import State
 from .tools import (
     get_all_projects,
+    not_covered_note,
+    project_evidence,
     select_best_projects_for_role,
     generate_ats_summary_and_email,
 )
@@ -318,78 +320,22 @@ def answer_from_cv(state: State, user_message: str) -> Optional[Dict[str, Any]]:
 # Project → explanation helpers
 # ------------------------------------------------------------
 
-def _match_criteria_to_project(
-    project: Dict[str, Any],
-    criteria: List[str],
-) -> List[str]:
+def _match_criteria_to_project(project: Dict[str, Any], criteria: List[str]) -> str:
+    """How a project meets the criteria, in the project's own words.
+
+    Criteria it says nothing about are named, never backed by a made-up reason.
     """
-    Produces bullet-level explanations of how this project fits each criterion.
-    Deterministic, no LLM. Great for transparent "why this fits" reasoning.
-    """
-    reasons: List[str] = []
-    tags_text = " ".join(project.get("tags", [])).lower()
-    summary_text = project.get("summary", "").lower()
-
-    for c in criteria:
-        c_low = c.lower()
-        evidence: List[str] = []
-
-        if c_low in tags_text:
-            evidence.append("tags")
-        if c_low in summary_text:
-            evidence.append("summary")
-
-        if not evidence:
-            # soft pattern-based explanations
-            if c_low in ["production_rag", "rag"]:
-                reasons.append(
-                    "- **Production RAG**: uses retrieval, embeddings, or vector DB; "
-                    "shows end-to-end pipeline thinking."
-                )
-            elif c_low == "ownership":
-                reasons.append(
-                    "- **Ownership**: describes end-to-end responsibility and measurable impact."
-                )
-            elif c_low == "leadership":
-                reasons.append(
-                    "- **Leadership**: shows initiative, cross-team impact or mentoring."
-                )
-            elif c_low == "communication":
-                reasons.append(
-                    "- **Communication**: project explanation is structured and business-facing."
-                )
-            elif c_low == "voice_ai":
-                reasons.append(
-                    "- **Voice AI**: directly applicable — Deepgram STT + TTS over WebSocket, "
-                    "barge-in, real-time streaming, and low-latency conversation loop."
-                )
-            elif c_low == "observability":
-                reasons.append(
-                    "- **Observability**: OTel tracing, LangSmith-compatible evaluation harness, "
-                    "critic agent scoring every turn on faithfulness/relevancy/factuality."
-                )
-            elif c_low == "low_latency":
-                # No hardcoded latency figure here on purpose — the measured
-                # number lives in one place (STATIC_PROJECTS in tools.py) so
-                # it can't drift out of sync with a second copy. See lesson 4a.
-                reasons.append(
-                    "- **Low Latency**: sentence-level parallel TTS synthesis and async "
-                    "WebSocket streaming keep response time low — see the project impact "
-                    "section above for the current measured benchmark."
-                )
-            continue
-
-        joined = " & ".join(evidence)
-        reasons.append(
-            f"- **{c}**: explicitly supported in the project {joined}."
-        )
-
-    if not reasons:
-        reasons.append(
-            "- Overall relevance: demonstrates ML/LLM engineering and production impact."
-        )
-
-    return reasons
+    lines: List[str] = []
+    not_covered: List[str] = []
+    for label, criterion in zip(humanize_criteria(criteria), criteria):
+        evidence = project_evidence(project, criterion)
+        if evidence:
+            lines.append(f"- **{label}**: {evidence}")
+        else:
+            not_covered.append(label)
+    if not_covered:
+        lines.append(f"- {not_covered_note(not_covered)}")
+    return "\n".join(lines)
 
 
 def format_project_deep_dive(
@@ -405,18 +351,17 @@ def format_project_deep_dive(
 
     impacts = "\n".join(f"- {i}" for i in impacts_list)
 
-    fit_reasons = _match_criteria_to_project(project, criteria)
-    fit_text = "\n".join(fit_reasons)
+    fit_text = _match_criteria_to_project(project, criteria)
 
     return (
         f"**Deep Dive {index+1} of {total}: {project['title']}**\n\n"
         f"**Target role:** {role}\n"
-        f"**Evaluation criteria:** {', '.join(criteria)}\n\n"
+        f"**Evaluation criteria:** {', '.join(humanize_criteria(criteria))}\n\n"
         f"**What this project is about**\n"
         f"{project['summary']}\n\n"
         f"**Impact (concrete outcomes)**\n{impacts}\n\n"
-        f"**Why this fits the role & criteria**\n{fit_text}\n\n"
-        f"📎 Repo: {project.get('link', '(link unavailable)')}\n\n"
+        f"**How this matches your criteria**\n{fit_text}\n\n"
+        f"📎 {project.get('link', '(link unavailable)')}\n\n"
         "Say **next** or **another** for the next project · **2** or **ats** for a summary.\n"
     )
 
@@ -474,69 +419,56 @@ def _is_job_description(msg: str) -> bool:
     return any(m in low for m in jd_markers) or len(words) > 40
 
 
+_CRITERIA_KEYWORDS = {
+    "production_rag": r"rag|retrieval|embeddings?|vector(?: \w+)?|graphrag",
+    "leadership": r"leadership|lead|leads|leading|mentor(?:s|ing)?",
+    "ownership": r"ownership|own|owns|end[- ]to[- ]end|shipped|ship",
+    "communication": r"communication|stakeholders?",
+    "deep_learning": r"transformers?|fine[- ]?tun(?:e|ing)|deep learning",
+    "voice_ai": r"voice|stt|tts|speech|asr|deepgram|phonebot|voicebot|telephony|audio",
+    "observability": r"observability|langsmith|langfuse|otel|opentelemetry|tracing|evaluation|evals",
+    "low_latency": r"low[- ]latency|real[- ]?time|streaming|latency",
+}
+
+
 def _extract_implicit_criteria(msg: str) -> List[str]:
-    """
-    Scan a single message for implicit criteria keywords.
-    Returns only what was actually mentioned — no fallback defaults.
-    Used when role + criteria arrive together in one message.
-    """
-    low = msg.lower()
-    raw: List[str] = []
-
-    if "rag" in low or "retrieval" in low or "embeddings" in low or "vector" in low:
-        raw.append("production rag")
-    if "leadership" in low or "lead" in low or "mentor" in low:
-        raw.append("leadership")
-    if any(w in low for w in ["ownership", "end-to-end", "end to end", "own", "shipped", "ship "]):
-        raw.append("ownership")
-    if "communication" in low or "stakeholder" in low:
-        raw.append("communication")
-    if any(w in low for w in ["transformer", "transformers", "fine-tuning", "fine-tune", "finetuning", "deep learning"]):
-        raw.append("deep learning")
-    if any(w in low for w in ["voice", "stt", "tts", "speech", "asr", "deepgram", "phonebot", "voicebot", "telephony", "audio"]):
-        raw.append("voice_ai")
-    if any(w in low for w in ["observability", "langsmith", "langfuse", "otel", "opentelemetry", "tracing", "evaluation", "evals"]):
-        raw.append("observability")
-    if any(w in low for w in ["low-latency", "low latency", "real-time", "realtime", "streaming", "latency"]):
-        raw.append("low_latency")
-
-    return normalize_criteria(raw)
+    """Known criteria mentioned in free text, as whole words ("own" is not in "known")."""
+    return [
+        criterion
+        for criterion, words in _CRITERIA_KEYWORDS.items()
+        if re.search(rf"\b(?:{words})\b", msg, re.IGNORECASE)
+    ]
 
 
-def _derive_criteria_from_jd(msg: str) -> List[str]:
-    """
-    Look for canonical criteria words in a JD and map through normalize_criteria.
-    """
-    low = msg.lower()
-    raw: List[str] = []
-
-    if "rag" in low or "retrieval" in low or "embeddings" in low or "vector" in low or "ranking" in low:
-        raw.append("production rag")
-    if "leadership" in low or "lead" in low or "mentor" in low:
-        raw.append("leadership")
-    if "ownership" in low or "end-to-end" in low or "end to end" in low:
-        raw.append("ownership")
-    if "communication" in low or "stakeholder" in low or "present" in low:
-        raw.append("communication")
-    if any(w in low for w in ["voice", "stt", "tts", "speech", "asr", "deepgram", "phonebot", "voicebot", "telephony", "audio"]):
-        raw.append("voice_ai")
-    if any(w in low for w in ["observability", "langsmith", "langfuse", "otel", "opentelemetry", "tracing", "evaluation pipeline"]):
-        raw.append("observability")
-    if any(w in low for w in ["low-latency", "low latency", "real-time", "realtime", "streaming", "latency"]):
-        raw.append("low_latency")
-
-    normalized = normalize_criteria(raw)
-    # simple fallback so we always have something
-    if not normalized:
-        normalized = ["production_rag", "ownership"]
-    return normalized
-
-
-# "add X", "please include X", "can you also consider X"
-_ADD_REQUEST_RE = re.compile(
+# Polite words before the actual request: "please add X", "can you also add X"
+_FILLER = (
     r"^(?:(?:please|ok|okay|and|also|oh|yes|yeah|so|now|i|i'd|we|we'd|would|like|want|need|"
-    r"to|can|could|you|let's|lets)[\s,]+)*(?:add|include|consider)\b[\s:,-]*(.*)$",
+    r"to|can|could|you|let's|lets)[\s,]+)*"
+)
+_ADD_REQUEST_RE = re.compile(
+    _FILLER + r"(add|include|consider)\b[\s:,-]*(.*)$", re.IGNORECASE | re.DOTALL
+)
+_REMOVE_RE = re.compile(
+    _FILLER + r"(?:remove|delete|drop|forget|take (?:out|off))\b[\s:,-]*(.*)$",
     re.IGNORECASE | re.DOTALL,
+)
+_REPLACE_RE = re.compile(
+    _FILLER + r"(?:replace|swap|change)\s+(.+?)\s+(?:with|for|to|by)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+# "change criteria", "update my criteria to X, Y"
+_SET_CRITERIA_RE = re.compile(
+    r"\b(?:change|update|set|switch)\s+(?:(?:the|my|our|your)\s+)?(?:evaluation\s+)?criteria\b"
+    r"(?:\s*(?:to|:)\s*(.+))?",
+    re.IGNORECASE | re.DOTALL,
+)
+_NAMES_CRITERIA_RE = re.compile(r"\b(?:criteri(?:on|a)|requirements?)\b", re.IGNORECASE)
+# "add someone to my team", "include a link": requests, but not for a criterion
+_NOT_A_CRITERION_RE = re.compile(
+    r"\b(?:someone|somebody|anyone|it|this|that|these|those|me|my|us|them|more|about|"
+    r"details?|info|information|links?|photos?|pictures?|examples?|salary|meeting|call|"
+    r"calendar|shortlist|projects?)\b",
+    re.IGNORECASE,
 )
 # "also X", "and X", "plus X"
 _ALSO_RE = re.compile(r"^(?:(?:and|also|plus|oh)[\s,]+)+", re.IGNORECASE)
@@ -546,7 +478,7 @@ _ADD_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _ADD_TAIL_RE = re.compile(
-    r"[\s,]*\b(?:too|as well|also|please|(?:as|to)\s+(?:(?:a|an|the|my|our|your)\s+)?"
+    r"[\s,]*\b(?:too|as well|also|please|(?:as|to|from|off|in)\s+(?:(?:a|an|the|my|our|your)\s+)?"
     r"(?:(?:new|another|extra)\s+)?(?:criterion|criteria|requirements?|list))$",
     re.IGNORECASE,
 )
@@ -572,6 +504,14 @@ def _split_criteria(text: str) -> List[str]:
     return cleaned
 
 
+def _strip_request_words(text: str) -> str:
+    """"a new criterion: RAG to the list" -> "RAG"."""
+    text = _ADD_LEAD_RE.sub("", text.strip())
+    while _ADD_TAIL_RE.search(text):
+        text = _ADD_TAIL_RE.sub("", text)
+    return text
+
+
 def _parse_added_criteria(msg: str) -> Optional[List[str]]:
     """Criteria the recruiter wants to add to the ones already set.
 
@@ -589,21 +529,55 @@ def _parse_added_criteria(msg: str) -> Optional[List[str]]:
         items = _split_criteria(_ALSO_RE.sub("", text))
         return items if items and all(canonical_criterion(i) for i in items) else None
 
-    rest = _ADD_LEAD_RE.sub("", request.group(1).strip())
-    while _ADD_TAIL_RE.search(rest):
-        rest = _ADD_TAIL_RE.sub("", rest)
+    verb = request.group(1).lower()
+    names_criteria = _NAMES_CRITERIA_RE.search(text) is not None
+    rest = _strip_request_words(request.group(2))
     low = rest.lower()
+    if not names_criteria and _NOT_A_CRITERION_RE.search(rest):
+        return None
     if "?" in rest or low in _NOT_CRITERIA or any(r in low for r in VALID_ROLES):
         return None
     if re.search(r"\b(?:he|him|his|sergiu)\b", low):
         return None
     items = _split_criteria(rest)
+    # "include" and "consider" are everyday words, so they need a clear criterion.
+    if verb != "add" and not names_criteria and not all(canonical_criterion(i) for i in items):
+        return None
     return items if all(len(i.split()) <= 6 for i in items) else None
 
 
+def _parse_criteria_edit(state: State, msg: str) -> Optional[Tuple[List[str], List[str]]]:
+    """(criteria to remove, items to add) for "remove X" or "replace X with Y".
+
+    None when the message is something else; ([], []) when it asks to remove a
+    criterion that is not on the list.
+    """
+    if not state.criteria or _explicit_candidate_question(msg) or _is_job_description(msg):
+        return None
+    text = msg.strip().strip(".,!?;:").strip()
+
+    def on_list(part: str) -> List[str]:
+        wanted = normalize_criteria(_split_criteria(_strip_request_words(part)), limit=100)
+        return [c for c in wanted if c in state.criteria]
+
+    replace = _REPLACE_RE.match(text)
+    if replace and on_list(replace.group(1)):
+        return on_list(replace.group(1)), _split_criteria(_strip_request_words(replace.group(2)))
+
+    remove = _REMOVE_RE.match(text)
+    if remove and (on_list(remove.group(1)) or _NAMES_CRITERIA_RE.search(text)):
+        return on_list(remove.group(1)), []
+    return None
+
+
 def is_criteria_input(state: State, msg: str) -> bool:
-    """True if skipping this message would lose a criterion."""
-    return _awaiting_criteria(state) or bool(_parse_added_criteria(msg))
+    """True if skipping this message would lose a change to the criteria."""
+    return (
+        _awaiting_criteria(state)
+        or bool(_parse_added_criteria(msg))
+        or _parse_criteria_edit(state, msg) is not None
+        or _SET_CRITERIA_RE.search(msg) is not None
+    )
 
 
 def _over_limit_note(names: List[str]) -> str:
@@ -646,6 +620,59 @@ def _add_criteria(state: State, items: List[str]) -> Dict[str, Any]:
     return {"reply": reply, "state": state}
 
 
+def _edit_criteria(state: State, remove: List[str], add: List[str]) -> Dict[str, Any]:
+    if not remove:
+        return {
+            "reply": (
+                "That isn't on your list. I'm evaluating against: "
+                f"**{', '.join(humanize_criteria(state.criteria))}**."
+            ),
+            "state": state,
+        }
+    kept = [c for c in state.criteria if c not in remove]
+    wanted = kept + [c for c in normalize_criteria(add, limit=100) if c not in kept]
+    state.criteria, left_out = wanted[:MAX_CRITERIA], wanted[MAX_CRITERIA:]
+    remember(state, "edit_criteria", {"removed": remove, "criteria": list(state.criteria)})
+    state.extra.pop("projects", None)
+    state.extra.pop("deep_dive_index", None)
+
+    reply = f"Removed **{', '.join(humanize_criteria(remove))}**. "
+    if state.criteria:
+        reply += f"I'm now evaluating against: **{', '.join(humanize_criteria(state.criteria))}**."
+    else:
+        reply += "Your list is empty now. Which criteria should I use instead?"
+    if left_out:
+        reply += _over_limit_note(left_out)
+    return {"reply": reply, "state": state}
+
+
+def _set_criteria(state: State, raw_crit: List[str]) -> Dict[str, Any]:
+    """Replace the whole list with what the recruiter named."""
+    recognized, unrecognized = _split_recognized_unrecognized(raw_crit)
+    if not recognized or len("".join(recognized)) < 3:
+        return {
+            "reply": (
+                "Please provide criteria with a bit more detail "
+                "(e.g. `production RAG`, `ownership`, `communication`)."
+            ),
+            "state": state,
+        }
+
+    left_out = recognized[MAX_CRITERIA:]
+    state.criteria = recognized[:MAX_CRITERIA]
+    state.extra.pop("projects", None)
+    state.extra.pop("deep_dive_index", None)
+    remember(
+        state,
+        "set_criteria",
+        {"criteria": state.criteria, "raw": raw_crit, "extra_context": unrecognized},
+    )
+    reply = _format_criteria_confirmation(role=state.role, recognized=state.criteria)
+    if left_out:
+        reply += _over_limit_note(left_out)
+    return {"reply": reply, "state": state}
+
+
 def _routes_to_cv(state: State, msg: str) -> bool:
     """CV Q&A is available anytime, except that it must not swallow criteria.
 
@@ -654,7 +681,7 @@ def _routes_to_cv(state: State, msg: str) -> bool:
     """
     if not _looks_like_cv_question(msg) or _explicit_candidate_question(msg):
         return _looks_like_cv_question(msg)
-    return not _awaiting_criteria(state) and not (state.role and _parse_added_criteria(msg))
+    return not (state.role and is_criteria_input(state, msg))
 
 
 def _split_recognized_unrecognized(raw_crit: List[str]) -> Tuple[List[str], List[str]]:
@@ -686,8 +713,7 @@ def _format_criteria_confirmation(
     if recognized:
         for c in recognized:
             # show canonical criteria nicely
-            label = c.replace("_", " ").title()
-            lines.append(f"- **{label}**")
+            lines.append(f"- **{humanize_criteria([c])[0]}**")
 
     lines.append(
         "\nFrom here you can:\n"
@@ -766,7 +792,11 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
             "state": state,
         }
 
-    if "change criteria" in low or "update criteria" in low:
+    set_request = _SET_CRITERIA_RE.search(msg)
+    if set_request and state.role and set_request.group(1):
+        return _set_criteria(state, _split_criteria(set_request.group(1)))
+
+    if set_request:
         remember(
             state,
             "change_criteria",
@@ -841,9 +871,33 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
     if state.role and state.criteria:
         # Before role and menu matching: "add developer experience" is not a new
         # role, and "add one more: ownership" is not a request for more projects.
+        edit = _parse_criteria_edit(state, msg)
+        if edit is not None:
+            return _edit_criteria(state, *edit)
         added = _parse_added_criteria(msg)
         if added is not None:
             return _add_criteria(state, added)
+
+        # A JD often contains "more" or "one", so handle it before menu words.
+        if _is_job_description(msg):
+            remember(
+                state,
+                "job_description",
+                {"text": msg, "role": state.role, "criteria": state.criteria},
+            )
+            from_jd = [c for c in _extract_implicit_criteria(msg) if c not in state.criteria]
+            if from_jd:
+                return _add_criteria(state, from_jd)
+            return {
+                "reply": (
+                    "Thanks for the job description. It adds no new criteria that I recognise, "
+                    f"so I'm still evaluating against "
+                    f"**{', '.join(humanize_criteria(state.criteria))}**.\n\n"
+                    "Say `add` and a criterion to extend the list, **next** for a project "
+                    "deep dive or **summary** for an ATS summary."
+                ),
+                "state": state,
+            }
 
         role = state.role
         criteria = state.criteria
@@ -878,7 +932,7 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
         # Also match short phrases containing a nav word (e.g. "next one", "show next")
         _NAV = _NAV_WORDS | {"another"}
         _low_words = low.split()
-        if low in _NAV or any(w in _NAV for w in _low_words):
+        if low in _NAV or (len(_low_words) <= 6 and any(w in _NAV for w in _low_words)):
             total = len(projects)
             if total == 0:
                 # ultra-defensive, should never happen
@@ -932,32 +986,11 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
                 "state": state,
             }
 
-        # JD dropped after we already know role+criteria → interpret as context
-        if _is_job_description(msg):
-            remember(
-                state,
-                "job_description",
-                {"text": msg, "role": role, "criteria": criteria},
-            )
-            return {
-                "reply": (
-                    "Thanks for sharing the job description — I'll keep it in mind for context.\n\n"
-                    "Given this JD and your current focus, Sergiu’s strongest matches are:\n"
-                    "- **ML/LLM engineering & production-grade systems**\n"
-                    "- **RAG / vector search and retrieval pipelines**\n"
-                    "- **MLOps: CI/CD, observability, and scalable deployment**\n\n"
-                    "You can now:\n"
-                    "1) Get a project deep dive (`1` / `another`)\n"
-                    "2) Generate an ATS-style summary (`2` / `ats`)"
-                ),
-                "state": state,
-            }
-
         # default menu reminder
         return {
             "reply": (
                 f"You're all set for a **{role}** search focusing on "
-                f"**{', '.join(criteria)}**.\n\n"
+                f"**{', '.join(humanize_criteria(criteria))}**.\n\n"
                 "You can:\n"
                 "1) Project deep dive (`1`, `another`, `next`)\n"
                 "2) ATS summary + email (`2`, `ats`)\n"
@@ -1051,7 +1084,15 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
     if not state.criteria:
         # If recruiter pasted a JD here *after* giving role, derive criteria
         if _is_job_description(msg):
-            crit = _derive_criteria_from_jd(msg)
+            crit = _extract_implicit_criteria(msg)
+            if not crit:
+                return {
+                    "reply": (
+                        "Thanks for the job description. I couldn't pick out criteria I know.\n\n"
+                        "Which 1–3 matter most to you? You can list them comma-separated."
+                    ),
+                    "state": state,
+                }
             state.criteria = crit
             remember(
                 state,
@@ -1061,7 +1102,7 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
             return {
                 "reply": (
                     "Got it — based on this job description, I’ll focus on:\n"
-                    f"**{', '.join(crit)}**.\n\n"
+                    f"**{', '.join(humanize_criteria(crit))}**.\n\n"
                     "You can reply with:\n"
                     "1) Project deep dive\n"
                     "2) ATS summary + email template\n\n"
@@ -1087,33 +1128,7 @@ def agent_turn(state: State, user_message: str) -> Dict[str, Any]:
         raw_crit = _parse_added_criteria(msg)
         if raw_crit is None:
             raw_crit = _split_criteria(msg)
-        recognized, unrecognized = _split_recognized_unrecognized(raw_crit)
-        if not recognized or len("".join(recognized)) < 3:
-            return {
-                "reply": (
-                    "Please provide criteria with a bit more detail "
-                    "(e.g. `production RAG`, `ownership`, `communication`)."
-                ),
-                "state": state,
-            }
-
-        left_out = recognized[MAX_CRITERIA:]
-        recognized = recognized[:MAX_CRITERIA]
-        state.criteria = recognized
-        remember(
-            state,
-            "set_criteria",
-            {"criteria": recognized, "raw": raw_crit, "extra_context": unrecognized},
-        )
-
-        reply = _format_criteria_confirmation(
-            role=state.role,
-            recognized=recognized,
-        )
-        if left_out:
-            reply += _over_limit_note(left_out)
-
-        return {"reply": reply, "state": state}
+        return _set_criteria(state, raw_crit)
 
     # --------------------------------------------------------
     # Final fallback (should rarely hit)

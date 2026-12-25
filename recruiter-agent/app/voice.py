@@ -372,7 +372,8 @@ async def voice_handler(ws: WebSocket, session_id: str, sample_rate: int = 48000
         # P2 — post-call interview summary (async, non-blocking)
         try:
             from .session_summary import generate_session_summary
-            summary = generate_session_summary(
+            summary = await asyncio.to_thread(
+                generate_session_summary,
                 session_id=session_id,
                 memory=ctx["state"].memory,
                 role=ctx["state"].role,

@@ -12,9 +12,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from opentelemetry import trace
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from .agent import agent_turn
+from .agent import agent_turn, is_criteria_input
 from .guardrails import check_topic, redact_pii
 from .outbound import get_campaign_manager, outbound_callback_handler, outbound_twiml_handler
 from .phone import phone_stream_handler, phone_twiml_handler
@@ -25,7 +25,14 @@ from .mcp import call_mcp_tool, list_mcp_tools
 from .models import ChatRequest, ChatResponse, State
 from .quality import StepKind, Trajectory
 from .session_store import load_session, save_session, session_store_info
-from .security import require_internal_access
+from .security import (
+    limit_chat,
+    limit_voice,
+    require_internal_access,
+    require_twilio,
+    twilio_configured,
+    voice_slot,
+)
 from .startup_checks import enforce_startup_config, run_checks
 from .telemetry.langfuse_setup import flush as langfuse_flush, init_langfuse
 from .telemetry.logging import configure_logging
@@ -145,7 +152,7 @@ async def serve_frontend_root():
 # /chat — main recruiter agent entrypoint
 # ------------------------------------------------------------------
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(limit_chat)])
 async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks) -> ChatResponse:
     """
     Main chat endpoint with full trajectory logging and OTel tracing.
@@ -163,28 +170,28 @@ async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks) -> 
         span.set_attribute("source", req.source or "")
         span.set_attribute("message_length", len(req.message))
 
-        # P4 — Topic enforcement: deflect off-topic messages before they reach the agent
-        is_on_topic, deflection = check_topic(req.message)
-        if not is_on_topic:
-            return ChatResponse(
-                reply=deflection,
-                state=req.state or {},
-                session_id=session_id,
-            )
-
         # Restore state — client payload takes priority; SQLite is the fallback.
         # This means a page-refresh or lost client state never resets the session.
         if req.state:
-            incoming = req.state if isinstance(req.state, dict) else dict(req.state)
-            state = State(
-                source=incoming.get("source"),
-                role=incoming.get("role"),
-                criteria=incoming.get("criteria", []),
-                memory=incoming.get("memory", []),
-                extra=incoming.get("extra", {}),
-            )
+            try:
+                state = State(
+                    source=req.state.get("source"),
+                    role=req.state.get("role"),
+                    criteria=req.state.get("criteria") or [],
+                    memory=req.state.get("memory") or [],
+                    # Projects never come from the browser; see State.for_client.
+                    extra={k: v for k, v in (req.state.get("extra") or {}).items() if k != "projects"},
+                )
+            except (ValidationError, AttributeError):
+                raise HTTPException(status_code=422, detail="Invalid conversation state")
         else:
             state = load_session(session_id) or State(source=req.source)
+
+        # Off-topic messages get a polite reply. Criteria are never off-topic:
+        # "add stakeholder management in the public sector" must reach the agent.
+        is_on_topic, deflection = check_topic(req.message)
+        if not is_on_topic and not is_criteria_input(state, req.message):
+            return ChatResponse(reply=deflection, state=state.for_client(), session_id=session_id)
 
         # Trajectory: log user turn — PII redacted before writing to traces/logs
         safe_message = redact_pii(req.message)
@@ -196,7 +203,8 @@ async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks) -> 
         )
 
         with tracer.start_as_current_span("agent.turn"):
-            result = agent_turn(state, req.message)
+            # In a thread, so a slow Gemini answer doesn't hold up other visitors.
+            result = await run_in_threadpool(agent_turn, state, req.message)
 
         if result is None:
             raise RuntimeError("agent_turn returned None")
@@ -426,7 +434,7 @@ class WebRTCOfferRequest(BaseModel):
     session_id: str = "default"
 
 
-@app.post("/webrtc/offer")
+@app.post("/webrtc/offer", dependencies=[Depends(limit_voice)])
 async def webrtc_offer_endpoint(req: WebRTCOfferRequest) -> Dict[str, Any]:
     """
     WebRTC SDP offer → answer (full ICE, non-trickle).
@@ -466,7 +474,7 @@ class CampaignCreateRequest(BaseModel):
     max_concurrent: int = 3
 
 
-@app.post("/outbound/campaign")
+@app.post("/outbound/campaign", dependencies=[Depends(require_internal_access)])
 async def create_campaign_endpoint(req: CampaignCreateRequest) -> Dict[str, Any]:
     """
     Create an outbound call campaign.
@@ -484,19 +492,19 @@ async def create_campaign_endpoint(req: CampaignCreateRequest) -> Dict[str, Any]
     return campaign.aggregate()
 
 
-@app.post("/outbound/campaign/{campaign_id}/start")
+@app.post("/outbound/campaign/{campaign_id}/start", dependencies=[Depends(require_internal_access)])
 async def start_campaign_endpoint(campaign_id: str) -> Dict[str, Any]:
     """Start dialing — respects max_concurrent gate and calling-hours compliance."""
     return await get_campaign_manager().start_campaign(campaign_id)
 
 
-@app.post("/outbound/campaign/{campaign_id}/pause")
+@app.post("/outbound/campaign/{campaign_id}/pause", dependencies=[Depends(require_internal_access)])
 async def pause_campaign_endpoint(campaign_id: str) -> Dict[str, Any]:
     ok = get_campaign_manager().pause_campaign(campaign_id)
     return {"paused": ok, "campaign_id": campaign_id}
 
 
-@app.get("/outbound/campaign/{campaign_id}")
+@app.get("/outbound/campaign/{campaign_id}", dependencies=[Depends(require_internal_access)])
 async def get_campaign_endpoint(campaign_id: str) -> Dict[str, Any]:
     mgr = get_campaign_manager()
     campaign = mgr.get_campaign(campaign_id)
@@ -505,14 +513,14 @@ async def get_campaign_endpoint(campaign_id: str) -> Dict[str, Any]:
     return campaign.aggregate()
 
 
-@app.post("/outbound/opt-out")
+@app.post("/outbound/opt-out", dependencies=[Depends(require_internal_access)])
 async def opt_out_endpoint(phone_number: str) -> Dict[str, Any]:
     """Add a number to the permanent opt-out list. No further calls will be attempted."""
     get_campaign_manager().add_opt_out(phone_number)
     return {"opted_out": True, "phone_number": phone_number}
 
 
-@app.post("/outbound/callback")
+@app.post("/outbound/callback", dependencies=[Depends(require_twilio)])
 async def outbound_callback_endpoint(request: Request) -> Dict[str, Any]:
     """
     Twilio status callback — updates call records (ringing/answered/completed/failed).
@@ -522,7 +530,7 @@ async def outbound_callback_endpoint(request: Request) -> Dict[str, Any]:
     return await outbound_callback_handler(dict(form))
 
 
-@app.post("/phone/twiml/outbound")
+@app.post("/phone/twiml/outbound", dependencies=[Depends(require_twilio)])
 async def outbound_twiml_endpoint(request: Request, session_id: str = "outbound") -> Response:
     """
     TwiML for outbound calls — includes GDPR/TCPA compliance disclosure
@@ -532,7 +540,7 @@ async def outbound_twiml_endpoint(request: Request, session_id: str = "outbound"
     return Response(content=xml, media_type="application/xml")
 
 
-@app.get("/outbound/status")
+@app.get("/outbound/status", dependencies=[Depends(require_internal_access)])
 async def outbound_status_endpoint() -> Dict[str, Any]:
     """Live concurrency stats + per-campaign aggregates."""
     return get_campaign_manager().status()
@@ -543,7 +551,7 @@ async def outbound_status_endpoint() -> Dict[str, Any]:
 # /phone/stream — Twilio Media Streams WebSocket: PSTN → mulaw → Deepgram → TTS
 # ------------------------------------------------------------------
 
-@app.post("/phone/twiml", include_in_schema=True)
+@app.post("/phone/twiml", include_in_schema=True, dependencies=[Depends(require_twilio)])
 async def phone_twiml_endpoint(request: Request) -> Response:
     """
     Twilio calls this when an inbound call is received.
@@ -562,17 +570,41 @@ async def phone_stream_endpoint(ws: WebSocket, session_id: str = "phone-default"
     synthesises reply as mulaw 8 kHz via Google Neural2-D, streams back to Twilio.
     Supports barge-in via Deepgram SpeechStarted + Twilio 'clear' event.
     """
-    await phone_stream_handler(ws, session_id)
+    if not twilio_configured():
+        await ws.close(code=1008)
+        return
+    with voice_slot(ws) as allowed:
+        if allowed:
+            await phone_stream_handler(ws, session_id)
+        else:
+            await ws.close(code=1013)
+
+
+async def _refuse_voice(ws: WebSocket) -> None:
+    await ws.accept()
+    await ws.send_text(json.dumps({
+        "type": "error",
+        "message": "Too many voice sessions right now. Please try again in a minute, or type instead.",
+    }))
+    await ws.close(code=1000)
 
 
 @app.websocket("/voice")
 async def voice_endpoint(ws: WebSocket, session_id: str = "default", sample_rate: int = 48000):
-    await voice_handler(ws, session_id, sample_rate)
+    with voice_slot(ws) as allowed:
+        if not allowed:
+            await _refuse_voice(ws)
+            return
+        await voice_handler(ws, session_id, sample_rate)
 
 
 @app.websocket("/voice/bench")
 async def voice_bench_endpoint(ws: WebSocket, session_id: str = "bench"):
-    await voice_bench_handler(ws, session_id)
+    with voice_slot(ws) as allowed:
+        if not allowed:
+            await _refuse_voice(ws)
+            return
+        await voice_bench_handler(ws, session_id)
 
 
 @app.get("/a2a/summary/{session_id}", dependencies=[Depends(require_internal_access)])
@@ -588,7 +620,7 @@ async def a2a_summary_endpoint(session_id: str) -> Dict[str, Any]:
 # /session/{session_id}/summary — P2: post-call interview summary
 # ------------------------------------------------------------------
 
-@app.get("/session/{session_id}/summary")
+@app.get("/session/{session_id}/summary", dependencies=[Depends(require_internal_access)])
 async def session_summary_endpoint(session_id: str) -> Dict[str, Any]:
     """
     Post-call structured interview summary for a completed voice session.
